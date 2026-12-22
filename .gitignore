@@ -1,0 +1,13 @@
+.venv/
+.cache/
+.pycache/
+**/__pycache__/
+*.pyc
+data/*.db
+data/*.db-*
+data/logs/
+data/exports/
+data/chrome-profile/
+data/server.log
+data/server.pid
+.DS_Store

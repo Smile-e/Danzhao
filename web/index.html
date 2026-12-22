@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#10251f">
+  <title>单招线索雷达</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true">
+    <defs>
+      <symbol id="i-radar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none"/><path d="M12 12l6.4-6.4"/></symbol>
+      <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+      <symbol id="i-tag" viewBox="0 0 24 24"><path d="M20.59 13.41 11 3.83A2 2 0 0 0 9.59 3H4a1 1 0 0 0-1 1v5.59A2 2 0 0 0 3.59 11l9.58 9.59a2 2 0 0 0 2.83 0l4.59-4.59a2 2 0 0 0 0-2.59Z"/><circle cx="7.5" cy="7.5" r="1" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
+      <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></symbol>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15.5-6.36L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.5 6.36L3 16M3 21v-5h5"/></symbol>
+      <symbol id="i-external" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6M12 19h8"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="m6 3 14 9-14 9V3Z"/></symbol>
+      <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></symbol>
+      <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></symbol>
+      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+      <symbol id="i-trend" viewBox="0 0 24 24"><path d="m3 17 6-6 4 4 8-8M15 7h6v6"/></symbol>
+      <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></symbol>
+      <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8Z"/></symbol>
+      <symbol id="i-phone" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.69 2.8a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.33 1.85.56 2.81.69A2 2 0 0 1 22 16.92Z"/></symbol>
+      <symbol id="i-filter" viewBox="0 0 24 24"><path d="M22 3H2l8 9.46V19l4 2v-8.54L22 3Z"/></symbol>
+      <symbol id="i-play-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m10 8 6 4-6 4V8Z"/></symbol>
+    </defs>
+  </svg>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark"><svg><use href="#i-radar"></use></svg></div>
+        <div class="brand-text">
+          <strong>单招线索雷达</strong>
+          <span>INTENT RADAR · LOCAL</span>
+        </div>
+      </div>
+      <div class="nav-label">工作台</div>
+      <nav class="nav">
+        <button class="nav-item active" data-view="leads" title="线索池">
+          <svg><use href="#i-users"></use></svg><span class="label">线索池</span><span class="nav-count" id="navLeadCount">0</span>
+        </button>
+        <button class="nav-item" data-view="keywords" title="关键词库">
+          <svg><use href="#i-tag"></use></svg><span class="label">关键词库</span>
+        </button>
+        <button class="nav-item" data-view="tasks" title="采集任务">
+          <svg><use href="#i-activity"></use></svg><span class="label">采集任务</span><span class="live-dot hidden" id="navLiveDot"></span>
+        </button>
+        <button class="nav-item" data-view="import" title="数据导入">
+          <svg><use href="#i-upload"></use></svg><span class="label">数据导入</span>
+        </button>
+        <button class="nav-item" data-view="settings" title="系统设置">
+          <svg><use href="#i-settings"></use></svg><span class="label">系统设置</span>
+        </button>
+      </nav>
+      <div class="side-target">
+        <div class="tiny-label">目标升学届别</div>
+        <div class="year" id="sideTargetYear">2027</div>
+        <div class="province" id="sideTargetProvince">湖南 · 高职单招</div>
+        <div class="bar"><span id="sideIntentBar"></span></div>
+        <small id="sideIntentText">高意向占比 0%</small>
+      </div>
+      <div class="side-foot"><i></i> 本地存储 · 数据不出本机</div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <div class="eyebrow" id="pageEyebrow">LEAD OPERATIONS</div>
+          <h1 id="pageTitle">线索池</h1>
+          <p id="pageSubtitle">从抖音公开评论中识别有单招意向的学生，按意向分优先跟进。</p>
+        </div>
+        <div class="top-actions">
+          <button class="btn ghost" id="btnImport"><svg><use href="#i-upload"></use></svg>导入数据</button>
+          <button class="btn primary" id="btnNewTask"><svg><use href="#i-plus"></use></svg>新建采集</button>
+        </div>
+      </header>
+
+      <div class="demo-banner hidden" id="demoBanner">
+        <div class="left"><span class="badge">演示数据</span><span id="demoBannerText">当前包含演示线索，仅用于体验流程，不代表真实用户。</span></div>
+        <div class="banner-actions">
+          <button id="btnBannerTasks">查看演示任务</button>
+          <button id="btnBannerClear">清空演示数据</button>
+        </div>
+      </div>
+
+      <!-- ============ 线索池 ============ -->
+      <section class="view active" id="view-leads">
+        <div class="kpi-grid" id="kpiGrid">
+          <div class="card kpi-card" style="--tint:#eaf5ee;--accent:#177a61"><div class="kpi-top"><span class="kpi-label">线索总数</span><span class="kpi-icon"><svg><use href="#i-users"></use></svg></span></div><div class="kpi-value" id="kpiTotal">0</div><div class="kpi-sub" id="kpiTotalSub">真实 0 · 演示 0</div></div>
+          <div class="card kpi-card" style="--tint:#edf8e5;--accent:#4b8d24"><div class="kpi-top"><span class="kpi-label">A 类高意向</span><span class="kpi-icon"><svg><use href="#i-zap"></use></svg></span></div><div class="kpi-value" id="kpiA">0</div><div class="kpi-sub" id="kpiASub">B 类可培育 0 条</div></div>
+          <div class="card kpi-card" style="--tint:#fff4e2;--accent:#aa7014"><div class="kpi-top"><span class="kpi-label">留有联系方式</span><span class="kpi-icon"><svg><use href="#i-phone"></use></svg></span></div><div class="kpi-value" id="kpiContact">0</div><div class="kpi-sub" id="kpiContactSub">可直接触达的公开线索</div></div>
+          <div class="card kpi-card" style="--tint:#ebf2fb;--accent:#446db1"><div class="kpi-top"><span class="kpi-label">今日新增</span><span class="kpi-icon"><svg><use href="#i-trend"></use></svg></span></div><div class="kpi-value" id="kpiToday">0</div><div class="kpi-sub" id="kpiTodaySub">累计评论证据 0 条</div></div>
+        </div>
+
+        <div class="insights-grid">
+          <div class="card insight-card">
+            <div class="insight-title"><h3>意向结构</h3><span>按评分自动分层</span></div>
+            <div class="grade-summary"><span class="big" id="gradeBig">0%</span><span class="desc">高意向线索占比</span></div>
+            <div class="stack-bar"><span class="seg-a" id="gradeBarA"></span><span class="seg-b" id="gradeBarB"></span><span class="seg-c" id="gradeBarC"></span></div>
+            <div class="grade-legend">
+              <div class="item"><span class="label"><i class="dot" style="background:#2da083"></i>A 高意向</span><span class="num" id="gradeLegendA">0</span></div>
+              <div class="item"><span class="label"><i class="dot" style="background:#efb54b"></i>B 可培育</span><span class="num" id="gradeLegendB">0</span></div>
+              <div class="item"><span class="label"><i class="dot" style="background:#c4cfc9"></i>C 低意向</span><span class="num" id="gradeLegendC">0</span></div>
+            </div>
+            <div class="grade-mini-foot"><span>已转化 <strong id="gradeConvert">0</strong> 条</span><span>证据总数 <strong id="gradeEvidence">0</strong> 条</span></div>
+          </div>
+          <div class="card insight-card">
+            <div class="insight-title"><h3>地域分布</h3><span>Top 6</span></div>
+            <div class="bar-list" id="regionBars"><div class="bars-empty">暂无地域数据</div></div>
+          </div>
+          <div class="card insight-card">
+            <div class="insight-title"><h3>关键词来源</h3><span>Top 6</span></div>
+            <div class="bar-list" id="keywordBars"><div class="bars-empty">暂无来源数据</div></div>
+          </div>
+        </div>
+
+        <div class="card classify-card">
+          <div class="classify-col">
+            <div class="insight-title"><h3>人群画像</h3><span>点击可筛选</span></div>
+            <div class="bar-list" id="personaBars"><div class="bars-empty">暂无分类数据</div></div>
+          </div>
+          <div class="classify-col">
+            <div class="insight-title"><h3>核心需求</h3><span>点击可筛选</span></div>
+            <div class="bar-list" id="needBars"><div class="bars-empty">暂无需求分类</div></div>
+          </div>
+          <div class="classify-col">
+            <div class="insight-title"><h3>目标年份</h3><span>按评论识别</span></div>
+            <div class="bar-list" id="yearBars"><div class="bars-empty">暂无年份数据</div></div>
+          </div>
+        </div>
+
+        <div class="card lead-card">
+          <div class="filter-bar">
+            <div class="search-box"><svg><use href="#i-search"></use></svg><input id="filterQuery" type="search" placeholder="搜索昵称、评论、地域、关键词、分类…" autocomplete="off"></div>
+            <select class="filter-select" id="filterGrade" aria-label="意向等级">
+              <option value="">全部意向</option><option value="A">A · 高意向</option><option value="B">B · 可培育</option><option value="C">C · 低意向</option>
+            </select>
+            <select class="filter-select" id="filterPersona" aria-label="人群分类">
+              <option value="">全部人群</option>
+              <option value="中职在校/应届">中职在校/应届</option>
+              <option value="中职往届/社会考生">中职往届/社会考生</option>
+              <option value="普高生">普高生</option>
+              <option value="家长">家长</option>
+              <option value="未识别">未识别</option>
+            </select>
+            <select class="filter-select" id="filterNeed" aria-label="核心需求">
+              <option value="">全部需求</option>
+              <option value="培训报班">培训报班</option>
+              <option value="备考资料">备考资料</option>
+              <option value="报名政策">报名政策</option>
+              <option value="考试时间">考试时间</option>
+              <option value="费用/分数">费用/分数</option>
+              <option value="院校选择">院校选择</option>
+              <option value="专业选择">专业选择</option>
+              <option value="意向表达">意向表达</option>
+              <option value="其他">其他</option>
+            </select>
+            <select class="filter-select" id="filterYear" aria-label="目标年份">
+              <option value="">全部年份</option>
+              <option value="2027届">2027届</option>
+              <option value="其他年份">其他年份</option>
+              <option value="未提及">未提及</option>
+            </select>
+            <select class="filter-select" id="filterStatus" aria-label="跟进状态">
+              <option value="">全部状态</option><option value="new">待跟进</option><option value="contacted">已联系</option><option value="following">跟进中</option><option value="converted">已转化</option><option value="invalid">无效</option>
+            </select>
+            <select class="filter-select" id="filterMode" aria-label="数据模式">
+              <option value="">全部数据</option><option value="real">真实数据</option><option value="demo">演示数据</option>
+            </select>
+            <select class="filter-select" id="filterContact" aria-label="联系方式">
+              <option value="">有无联系方式</option><option value="1">留有联系方式</option><option value="0">暂无联系方式</option>
+            </select>
+            <button class="filter-reset" id="filterReset">重置</button>
+            <button class="btn ghost sm" id="btnExportFiltered" title="按当前筛选条件导出 CSV"><svg><use href="#i-download"></use></svg>CSV</button>
+            <button class="btn soft sm" id="btnExportExcel" title="按当前筛选条件导出 Excel（.xlsx）"><svg><use href="#i-download"></use></svg>导出 Excel</button>
+          </div>
+          <div class="bulk-bar hidden" id="bulkBar">
+            <span>已选 <strong id="bulkCount">0</strong> 条线索</span>
+            <span class="spacer"></span>
+            <select id="bulkStatus">
+              <option value="contacted">批量标记：已联系</option><option value="following">批量标记：跟进中</option><option value="converted">批量标记：已转化</option><option value="invalid">批量标记：无效</option><option value="new">批量标记：待跟进</option>
+            </select>
+            <button class="btn soft xs" id="btnBulkApply">应用状态</button>
+            <button class="btn danger xs" id="btnBulkDelete"><svg><use href="#i-trash"></use></svg>删除</button>
+          </div>
+          <div id="leadTableWrap">
+            <div class="table-wrap">
+              <table class="lead-table" id="leadTable">
+                <thead>
+                  <tr>
+                    <th><input type="checkbox" id="checkAllLeads" aria-label="全选当前页"></th>
+                    <th>线索用户</th>
+                    <th>意向评分</th>
+                    <th>详细分类</th>
+                    <th>最新评论 / 来源</th>
+                    <th>联系方式</th>
+                    <th>跟进状态</th>
+                    <th>最近发现</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="leadTableBody"></tbody>
+              </table>
+            </div>
+            <div class="table-foot" id="tableFoot">
+              <div><span id="tableTotalText">共 0 条</span> · <span id="pageSizeText">第 1 / 1 页</span></div>
+              <div class="pagination" id="pagination"></div>
+            </div>
+          </div>
+          <div class="empty-state hidden" id="leadEmpty">
+            <div class="empty-art"><svg><use href="#i-radar"></use></svg></div>
+            <h3 id="leadEmptyTitle">还没有符合条件的线索</h3>
+            <p id="leadEmptyDesc">调整筛选条件，或者先载入演示数据体验完整流程，也可以直接发起一次真实采集。</p>
+            <div class="empty-actions">
+              <button class="btn ghost" id="btnEmptyReset">清空筛选</button>
+              <button class="btn lime" id="btnEmptySeed">载入演示数据</button>
+              <button class="btn primary" id="btnEmptyTask">新建采集</button>
+              <button class="btn ghost" id="btnEmptyImport">导入已有数据</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 关键词库 ============ -->
+      <section class="view" id="view-keywords">
+        <div class="two-col">
+          <div class="card">
+            <form class="add-keyword-bar" id="keywordForm">
+              <input class="kw-input" id="kwInput" maxlength="40" placeholder="输入新关键词，例如：湖南单招面试" required>
+              <select id="kwPriority" aria-label="关键词优先级"><option value="1">P1 · 核心</option><option value="2" selected>P2 · 拓展</option><option value="3">P3 · 观察</option></select>
+              <input class="note-input" id="kwNote" maxlength="120" placeholder="备注（选填）">
+              <button class="btn primary" type="submit"><svg><use href="#i-plus"></use></svg>添加关键词</button>
+            </form>
+            <div class="section-head" style="padding:15px 18px 3px;margin:0"><h2>关键词库 <span class="sub" id="keywordCountText">0 个启用</span></h2></div>
+            <div class="keyword-list" id="keywordList"></div>
+          </div>
+          <div>
+            <div class="card side-panel">
+              <div class="section-head" style="margin-bottom:2px"><h3>建议补充</h3><span class="sub">按目标年份与省份生成</span></div>
+              <div class="suggest-list" id="suggestionList"></div>
+              <button class="btn soft sm block" id="btnAddAllSuggestions" style="margin-top:11px">全部加入关键词库</button>
+            </div>
+            <div class="card side-panel">
+              <div class="section-head" style="margin-bottom:2px"><h3>采集什么词更容易出线索</h3></div>
+              <ul class="tip-list">
+                <li><b>问题型</b>：怎么报名、报名时间、考什么、有哪些学校，评论里更容易出现真实考生。</li>
+                <li><b>身份型</b>：中专升大专、职高升大专、往届生单招，帮助锁定中职与往届人群。</li>
+                <li><b>地域型</b>：湖南单招、长沙单招、株洲单招，适合先做本地成交。</li>
+                <li>大词“单招”流量大但噪音多，建议同时保留 P1 精准词。</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 采集任务 ============ -->
+      <section class="view" id="view-tasks">
+        <div class="card task-builder">
+          <div class="section-head">
+            <h2>发起采集 <span class="sub">搜索关键词 → 打开视频 → 读取公开评论 → 自动评分入库</span></h2>
+          </div>
+          <form id="taskForm">
+            <div class="form-grid">
+              <div class="field">
+                <label for="taskName">任务名称 <small>选填，留空自动生成</small></label>
+                <input id="taskName" maxlength="80" placeholder="例如：12 月湖南单招线索扫描">
+              </div>
+              <div class="field">
+                <span class="field-label">采集模式</span>
+                <div class="mode-tabs">
+                  <div class="mode-option"><input type="radio" name="taskMode" id="modeDemo" value="demo" checked><label for="modeDemo"><span class="mode-icon"><svg><use href="#i-play-circle"></use></svg></span><span class="mode-text"><strong>演示采集</strong><span>用内置合成数据走通流程</span></span></label></div>
+                  <div class="mode-option"><input type="radio" name="taskMode" id="modeReal" value="real"><label for="modeReal"><span class="mode-icon"><svg><use href="#i-radar"></use></svg></span><span class="mode-text"><strong>真实采集</strong><span>打开 Chrome 抓取抖音公开评论</span></span></label></div>
+                </div>
+              </div>
+              <div class="field span-2">
+                <span class="field-label">选择关键词 <small id="selectedKwCount">已选 0 个</small></span>
+                <div class="kw-picker" id="taskKeywordPicker"></div>
+                <div style="display:flex;gap:7px;margin-top:2px">
+                  <input class="form-input" id="taskExtraKeywords" style="flex:1;padding-right:11px" placeholder="临时补充关键词，多个用逗号分隔（无需先加入关键词库）">
+                  <button class="btn soft sm" type="button" id="btnAddExtraKeyword">加入本次</button>
+                </div>
+                <div class="task-keywords" id="extraKeywordTags"></div>
+              </div>
+              <div class="field span-2">
+                <label class="check-row" for="taskIpFilter"><input type="checkbox" id="taskIpFilter" checked><span><strong>只保留 IP 属地为 <span id="taskIpProvince">湖南</span> 的评论</strong><small>外省或没有 IP 属地的真实评论会被直接跳过；演示采集不受影响。</small></span></label>
+              </div>
+              <div class="field">
+                <label for="taskMaxVideos">每个关键词最多读取视频数 <small>1–200</small></label>
+                <input id="taskMaxVideos" type="number" min="1" max="200" value="12">
+              </div>
+              <div class="field">
+                <label for="taskMaxComments">每个视频最多读取评论数 <small>1–500</small></label>
+                <input id="taskMaxComments" type="number" min="1" max="500" value="80">
+              </div>
+            </div>
+            <div class="builder-foot">
+              <div class="hint"><svg><use href="#i-info"></use></svg><span id="taskModeHint">演示模式使用内置合成评论，不会访问抖音，适合先熟悉评分与跟进流程。</span></div>
+              <button class="btn primary" type="submit" id="btnCreateTask"><svg><use href="#i-play"></use></svg>开始采集</button>
+            </div>
+          </form>
+        </div>
+        <div class="section-head" style="margin:18px 2px 10px"><h2>任务记录 <span class="sub" id="taskCountText">0 个任务</span></h2><button class="btn text sm" id="btnRefreshTasks"><svg><use href="#i-refresh"></use></svg>刷新</button></div>
+        <div class="task-list" id="taskList"></div>
+      </section>
+
+      <!-- ============ 数据导入 ============ -->
+      <section class="view" id="view-import">
+        <div class="import-grid">
+          <div class="card import-card">
+            <div class="import-top">
+              <h3>导入采集结果</h3>
+              <div class="import-actions">
+                <button class="btn soft sm" id="btnImportExample">填入示例</button>
+                <input type="file" id="fileInput" accept=".json,.csv,application/json,text/csv" class="hidden">
+                <label class="btn ghost sm" for="fileInput" id="btnChooseFile"><svg><use href="#i-upload"></use></svg>读取 JSON / CSV 文件</label>
+              </div>
+            </div>
+            <textarea class="import-textarea" id="importTextarea" spellcheck="false" placeholder="在这里粘贴 JSON 数组，或点击右上角读取 JSON / CSV 文件…"></textarea>
+            <div class="import-submit">
+              <div class="left">
+                <label for="importMode">数据标记</label>
+                <select class="filter-select" id="importMode" style="min-width:112px"><option value="real">真实数据</option><option value="demo">演示数据</option></select>
+                <span id="importLineCount">等待输入</span>
+              </div>
+              <button class="btn primary" id="btnDoImport"><svg><use href="#i-database"></use></svg>导入并评分</button>
+            </div>
+            <div class="import-result hidden" id="importResult"></div>
+          </div>
+          <div>
+            <div class="card side-panel">
+              <div class="section-head" style="margin-bottom:2px"><h3>字段说明</h3><span class="sub">只有 text 必填</span></div>
+              <table class="format-table">
+                <tr><td>text</td><td>评论内容，必填</td></tr>
+                <tr><td>nickname</td><td>用户昵称；缺失时记为“抖音用户”</td></tr>
+                <tr><td>author_id</td><td>平台用户 ID，用于去重合并；缺失时按昵称 + 属地合并</td></tr>
+                <tr><td>author_region</td><td>IP 属地或地域，如“湖南·长沙”</td></tr>
+                <tr><td>keyword</td><td>来源关键词</td></tr>
+                <tr><td>video_id / video_title / video_url</td><td>评论所在视频信息，用于回溯证据</td></tr>
+                <tr><td>profile_url</td><td>抖音主页链接</td></tr>
+                <tr><td>is_creator</td><td>是否机构/创作者，true 会降低意向分</td></tr>
+              </table>
+            </div>
+            <div class="card side-panel">
+              <div class="section-head" style="margin-bottom:2px"><h3>三种入库方式</h3></div>
+              <div class="steps">
+                <div class="step"><span class="no">1</span><div class="txt"><b>后台真实采集</b>：先登录一次抖音，再在“采集任务”中发起真实采集，结果自动入库。</div></div>
+                <div class="step"><span class="no">2</span><div class="txt"><b>导入 JSON / CSV</b>：把其他工具或脚本整理的数据粘贴到左侧，字段映射后自动去重、评分。</div></div>
+                <div class="step"><span class="no">3</span><div class="txt"><b>调用本地接口</b>：<span class="mono">POST /api/ingest</span>，JSON 体为 <span class="mono">{"records":[...]}</span>，适合接入你自己的采集脚本。</div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 系统设置 ============ -->
+      <section class="view" id="view-settings">
+        <div class="settings-grid">
+          <div class="card settings-card">
+            <h3>线索识别规则</h3>
+            <p class="desc">修改目标年份、省份或分级阈值后，系统会自动对已有线索重新评分。意向分满分 100。</p>
+            <form id="settingsForm">
+              <div class="form-grid">
+                <div class="field"><label for="setTargetYear">目标升学年份</label><input id="setTargetYear" type="number" min="2020" max="2100"></div>
+                <div class="field"><label for="setProvince">重点省份</label><select id="setProvince"></select></div>
+                <div class="field span-2"><label class="check-row" for="setOnlyProvince"><input type="checkbox" id="setOnlyProvince"><span><strong>只保留 IP 属地为 <span id="setOnlyProvinceName">湖南</span> 的真实评论</strong><small>开启后，采集与导入时外省/无属地的真实评论直接跳过；历史外省线索自动隐藏但不删除，关闭后恢复显示。</small></span></label></div>
+                <div class="field"><label for="setGradeA">A 类高意向阈值 <small>分数 ≥</small></label><input id="setGradeA" type="number" min="0" max="100"></div>
+                <div class="field"><label for="setGradeB">B 类可培育阈值 <small>分数 ≥</small></label><input id="setGradeB" type="number" min="0" max="100"></div>
+                <div class="field"><label for="setMaxVideos">每词默认读取视频数</label><input id="setMaxVideos" type="number" min="1" max="200"></div>
+                <div class="field"><label for="setMaxComments">每视频默认评论上限</label><input id="setMaxComments" type="number" min="1" max="500"></div>
+                <div class="field"><label for="setDelayMin">采集最小间隔（秒）</label><input id="setDelayMin" type="number" step="0.1" min="0.5" max="30"></div>
+                <div class="field"><label for="setDelayMax">采集最大间隔（秒）</label><input id="setDelayMax" type="number" step="0.1" min="0.5" max="60"></div>
+                <div class="field span-2"><label for="setKeepDays">建议数据保留天数 <small>用于团队内部数据治理</small></label><input id="setKeepDays" type="number" min="1" max="3650"></div>
+              </div>
+              <div class="settings-foot"><button class="btn primary" type="submit" id="btnSaveSettings"><svg><use href="#i-check"></use></svg>保存设置</button></div>
+            </form>
+          </div>
+          <div>
+            <div class="card settings-card">
+              <h3>数据管理</h3>
+              <p class="desc" id="dataCountText">所有线索、证据与任务均保存在本机 SQLite 数据库中。</p>
+              <div class="danger-zone">
+                <button class="btn primary block" id="btnExportAllExcel"><svg><use href="#i-download"></use></svg>导出全部线索 Excel（.xlsx）</button>
+                <button class="btn ghost block" id="btnExportAll"><svg><use href="#i-download"></use></svg>导出全部线索 CSV</button>
+                <button class="btn ghost block" id="btnSeedDemo"><svg><use href="#i-refresh"></use></svg>重新载入演示数据</button>
+                <button class="btn danger block" id="btnClearDemo"><svg><use href="#i-trash"></use></svg>清空演示数据</button>
+              </div>
+            </div>
+            <div class="card settings-card" style="margin-top:14px">
+              <h3>采集环境</h3>
+              <p class="desc">真实采集通过本机 Chrome 完成，登录状态只保存在本地浏览器配置目录。</p>
+              <div class="sys-list" id="sysInfo"></div>
+              <div class="callout" style="margin-top:12px"><svg><use href="#i-terminal"></use></svg><div>首次真实采集前，先在终端运行下面命令并扫码登录：<div class="code-line"><span>./start.sh login</span><button class="copy-cmd" data-copy="./start.sh login">复制</button></div></div></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="overlay" id="drawerOverlay"></div>
+  <aside class="drawer" id="leadDrawer" aria-hidden="true"><div id="drawerContent" style="display:flex;flex-direction:column;height:100%"></div></aside>
+  <div id="modalRoot"></div>
+  <div class="toast-root" id="toastRoot"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
