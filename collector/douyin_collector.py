@@ -10,9 +10,9 @@ import sys
 import time
 import traceback
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 from urllib.parse import parse_qs, quote, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,10 +21,18 @@ if str(ROOT) not in sys.path:
 
 from app import db, service, stopflag  # noqa: E402
 from app.config import LOG_DIR, PROFILE_DIR  # noqa: E402
+from app.scoring import CITY_TO_PROVINCE, PROVINCES  # noqa: E402
 
 
 SEARCH_URL = "https://www.douyin.com/search/{keyword}?type=video"
 VIDEO_URL = "https://www.douyin.com/video/{video_id}"
+
+COMMENT_CONTAINER_SELECTORS = [
+    '[data-e2e="comment-list"]',
+    '[class*="comment-mainContent"]',
+    '[class*="commentList"]',
+    '[class*="comment-list"]',
+]
 
 COMMENT_ITEM_SELECTORS = [
     '[data-e2e="comment-item"]',
@@ -131,6 +139,15 @@ def _first_text(value: Any) -> str:
     return str(value or "")
 
 
+def build_search_url(keyword: str, sort_type: str = "0", publish_time: str = "0") -> str:
+    url = SEARCH_URL.format(keyword=quote(keyword))
+    if str(sort_type) in ("1", "2"):
+        url += f"&sort_type={sort_type}"
+    if str(publish_time) in ("1", "7", "180"):
+        url += f"&publish_time={publish_time}"
+    return url
+
+
 class DouyinCollector:
     def __init__(self, task: Dict[str, Any], settings: Dict[str, Any]) -> None:
         self.task = task
@@ -141,20 +158,85 @@ class DouyinCollector:
         self.max_videos = max(1, int(self.config.get("max_videos", 12)))
         self.max_comments = max(1, int(self.config.get("max_comments", 80)))
         self.include_replies = bool(self.config.get("include_replies", True))
+        self.max_reply_expands = max(0, int(self.config.get("max_reply_expands", 5)))
         self.wait_captcha = bool(self.config.get("wait_captcha", True))
+        raw_sort = str(self.config.get("sort_type") or "0")
+        self.sort_type = raw_sort if raw_sort in ("0", "1", "2") else "0"
+        raw_pub = str(self.config.get("publish_time") or "0")
+        self.publish_time = raw_pub if raw_pub in ("0", "1", "7", "180") else "0"
+        self.skip_recent_hours = max(0, int(self.config.get("skip_recent_hours", 24)))
+        self.target_province = str(settings.get("province") or "湖南")
+        self.only_target_province = bool(settings.get("only_target_province", True))
+        self._target_cities = [city for city, prov in CITY_TO_PROVINCE.items() if prov == self.target_province]
+        self._other_provinces = [prov for prov in PROVINCES if prov != self.target_province]
         self.delay_min = float(settings.get("delay_min", 1.8))
         self.delay_max = max(self.delay_min, float(settings.get("delay_max", 4.2)))
         self.captcha_wait_seconds = int(self.config.get("captcha_wait_seconds", 360))
         self.run_started = time.time()
+        self._current_keyword = ""
+        self.visited_videos: Set[str] = set()
         self.video_meta: Dict[str, Dict[str, Any]] = {}
         self.search_videos: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self.comments: Dict[str, "OrderedDict[str, Dict[str, Any]]"] = {}
         self.total_stats = {
             "progress": 0, "scanned_videos": 0, "comments_seen": 0,
             "new_leads": 0, "updated_leads": 0, "new_evidence": 0,
-            "skipped": 0, "filtered_region": 0, "errors": 0, "message": "准备打开浏览器",
+            "skipped": 0, "filtered_region": 0, "skipped_videos_region": 0,
+            "skipped_videos_dup": 0, "replies_expanded": 0,
+            "errors": 0, "message": "准备打开浏览器",
             "current_keyword": "",
         }
+
+    def _is_other_province_video(self, title: str) -> Optional[str]:
+        """当开启仅保留目标省份时，若视频标题显式指向其他省份且未提目标省份/城市，返回外省名。"""
+        if not title or not self.only_target_province:
+            return None
+        if self.target_province in title or any(city in title for city in self._target_cities):
+            return None
+        for prov in self._other_provinces:
+            if prov in title:
+                return prov
+        return None
+
+    def _was_recently_crawled(self, video_id: str) -> bool:
+        if self.skip_recent_hours <= 0 or not video_id:
+            return False
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=self.skip_recent_hours)).isoformat(timespec="seconds")
+        try:
+            with db.session() as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM evidences WHERE video_id = ? AND captured_at >= ? LIMIT 1",
+                    (video_id, cutoff),
+                ).fetchone()
+                return row is not None
+        except Exception:
+            return False
+
+    def filter_candidate_videos(self, video_ids: List[str], check_recent_db: bool = True) -> List[str]:
+        """对搜索出的候选视频执行任务内去重、历史冷却去重与外省标题预过滤。"""
+        selected: List[str] = []
+        for video_id in video_ids:
+            if len(selected) >= self.max_videos:
+                break
+            if video_id in self.visited_videos:
+                self.total_stats["skipped_videos_dup"] = int(self.total_stats.get("skipped_videos_dup", 0)) + 1
+                log(f"跳过任务内重复视频：{video_id}")
+                continue
+            title = str((self.video_meta.get(video_id) or {}).get("title") or "")
+            other_prov = self._is_other_province_video(title)
+            if other_prov:
+                self.visited_videos.add(video_id)
+                self.total_stats["skipped_videos_region"] = int(self.total_stats.get("skipped_videos_region", 0)) + 1
+                log(f"跳过外省视频（标题含「{other_prov}」）：{video_id}")
+                continue
+            if check_recent_db and self._was_recently_crawled(video_id):
+                self.visited_videos.add(video_id)
+                self.total_stats["skipped_videos_dup"] = int(self.total_stats.get("skipped_videos_dup", 0)) + 1
+                log(f"跳过近 {self.skip_recent_hours} 小时内已采集视频：{video_id}")
+                continue
+            self.visited_videos.add(video_id)
+            selected.append(video_id)
+        return selected
 
     # ---------- 浏览器与网络响应 ----------
     def _launch(self):
@@ -477,12 +559,22 @@ class DouyinCollector:
             if video_id not in self.search_videos:
                 self.search_videos[video_id] = self.video_meta[video_id]
 
+    def _candidate_usable_count(self) -> int:
+        usable = 0
+        for video_id, meta in self.search_videos.items():
+            if video_id in self.visited_videos:
+                continue
+            if self._is_other_province_video(str(meta.get("title") or "")):
+                continue
+            usable += 1
+        return usable
+
     def search_keyword(self, page, keyword: str) -> List[str]:
         self._current_keyword = keyword
         self.search_videos = OrderedDict()
         log(f"搜索关键词：{keyword}")
         self._update(current_keyword=keyword, message=f"正在搜索：{keyword}")
-        url = SEARCH_URL.format(keyword=quote(keyword))
+        url = build_search_url(keyword, self.sort_type, self.publish_time)
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=45000)
         except Exception as exc:
@@ -492,10 +584,10 @@ class DouyinCollector:
         self._extract_search_dom(page)
         idle_rounds = 0
         last_count = len(self.search_videos)
-        max_rounds = max(5, min(14, self.max_videos))
+        max_rounds = max(5, min(16, self.max_videos + 4))
         for round_index in range(max_rounds):
             _check_stop()
-            if len(self.search_videos) >= self.max_videos:
+            if self._candidate_usable_count() >= self.max_videos:
                 break
             try:
                 page.mouse.move(720, 620)
@@ -514,8 +606,9 @@ class DouyinCollector:
             last_count = current
             if round_index == 2:
                 self._guard_captcha(page, "搜索页")
-        video_ids = list(self.search_videos.keys())[: self.max_videos]
-        if not video_ids:
+        all_candidates = list(self.search_videos.keys())
+        video_ids = self.filter_candidate_videos(all_candidates)
+        if not all_candidates:
             try:
                 page_title = page.title()
                 current_url = page.url
@@ -530,7 +623,10 @@ class DouyinCollector:
             except Exception:
                 log(f"关键词「{keyword}」未解析到视频。")
         else:
-            log(f"关键词「{keyword}」获取到 {len(video_ids)} 个视频")
+            log(
+                f"关键词「{keyword}」发现 {len(all_candidates)} 个视频，"
+                f"预过滤后待采集 {len(video_ids)} 个"
+            )
         return video_ids
 
     def _extract_comments_dom(self, page, video_id: str) -> List[Dict[str, Any]]:
@@ -600,9 +696,57 @@ class DouyinCollector:
                 continue
         return results
 
-    def collect_video(self, context, video_id: str) -> List[Dict[str, Any]]:
-        page = context.new_page()
-        self._attach_network(page)
+    def _comment_scroll_point(self, page) -> tuple[float, float]:
+        for selector in COMMENT_CONTAINER_SELECTORS:
+            try:
+                locator = page.locator(selector).first
+                if locator.count() > 0:
+                    box = locator.bounding_box(timeout=600)
+                    if box and box.get("width", 0) > 80 and box.get("height", 0) > 80:
+                        return (box["x"] + box["width"] * 0.5, box["y"] + min(box["height"] * 0.5, 320.0))
+            except Exception:
+                continue
+        return (1120.0, 640.0)
+
+    def _expand_replies(self, page, video_id: str) -> int:
+        if not self.include_replies or self.max_reply_expands <= 0:
+            return 0
+        if len(self.comments.get(video_id, {})) >= self.max_comments:
+            return 0
+        expanded = 0
+        try:
+            locator = page.locator("button, span, div").filter(
+                has_text=re.compile(r"^(?:展开\s*\d*\s*条?更多?回复|查看\s*\d+\s*条回复)$")
+            )
+            total = min(locator.count(), self.max_reply_expands * 3)
+        except Exception:
+            return 0
+        for idx in range(total):
+            _check_stop()
+            if expanded >= self.max_reply_expands:
+                break
+            if len(self.comments.get(video_id, {})) >= self.max_comments:
+                break
+            try:
+                btn = locator.nth(idx)
+                if not btn.is_visible(timeout=400):
+                    continue
+                btn.scroll_into_view_if_needed(timeout=800)
+                btn.click(timeout=1200)
+                expanded += 1
+                self._wait_network(page, random.uniform(0.8, 1.5))
+            except Exception:
+                continue
+        if expanded:
+            self.total_stats["replies_expanded"] = int(self.total_stats.get("replies_expanded", 0)) + expanded
+            log(f"视频 {video_id} 展开二级回复 {expanded} 处")
+        return expanded
+
+    def collect_video(self, context, video_id: str, page=None) -> List[Dict[str, Any]]:
+        owns_page = page is None
+        if owns_page:
+            page = context.new_page()
+            self._attach_network(page)
         dom_records: List[Dict[str, Any]] = []
         try:
             log(f"打开视频 {video_id}")
@@ -628,16 +772,26 @@ class DouyinCollector:
                     "video_id": video_id, "title": meta_description[:300],
                     "source_url": f"https://www.douyin.com/video/{video_id}",
                 }
-            # 评论区通常位于详情页右侧，用鼠标滚轮触发评论分页。
+            # 如果详情页才读到完整标题且明确属于外省视频，可提前跳过深滚
+            other_prov = self._is_other_province_video(str((self.video_meta.get(video_id) or {}).get("title") or ""))
+            if other_prov:
+                self.total_stats["skipped_videos_region"] = int(self.total_stats.get("skipped_videos_region", 0)) + 1
+                log(f"详情页标题含外省「{other_prov}」，跳过深滚：{video_id}")
+                self.comments.pop(video_id, None)
+                return []
+
+            # 动态计算滚动轮次，优先定位实际评论滚动容器
+            max_scroll_rounds = max(10, min(40, self.max_comments // 12 + 4))
+            scroll_x, scroll_y = self._comment_scroll_point(page)
             idle_rounds = 0
             last_count = 0
-            for round_index in range(10):
+            for round_index in range(max_scroll_rounds):
                 _check_stop()
                 current_count = len(self.comments.get(video_id, {}))
                 if current_count >= self.max_comments:
                     break
                 try:
-                    page.mouse.move(1120, 640)
+                    page.mouse.move(scroll_x, scroll_y)
                     page.mouse.wheel(0, random.randint(900, 1500))
                 except Exception:
                     try:
@@ -655,7 +809,9 @@ class DouyinCollector:
                 else:
                     idle_rounds = 0
                 last_count = new_count
-            if not self.comments.get(video_id):
+            if self.comments.get(video_id):
+                self._expand_replies(page, video_id)
+            else:
                 dom_records = self._extract_comments_dom(page, video_id)
         except CaptchaTimeout:
             raise
@@ -665,12 +821,13 @@ class DouyinCollector:
             log(f"视频 {video_id} 解析异常：{exc}")
             self.total_stats["errors"] = int(self.total_stats.get("errors", 0)) + 1
         finally:
-            try:
-                page.close()
-            except Exception:
-                pass
+            if owns_page:
+                try:
+                    page.close()
+                except Exception:
+                    pass
 
-        network_records = list((self.comments.get(video_id) or {}).values())
+        network_records = list((self.comments.pop(video_id, None) or {}).values())
         # 网络接口拿到评论时优先使用；否则使用同一详情页的 DOM 兜底结果。
         records = network_records or dom_records
         # 补全视频标题，按采集上限截断。
@@ -688,6 +845,8 @@ class DouyinCollector:
             playwright, context = self._launch()
             page = context.new_page()
             self._attach_network(page)
+            video_page = context.new_page()
+            self._attach_network(video_page)
             self.total_stats["message"] = "浏览器已就绪，准备搜索"
             self._update()
             keyword_total = len(self.keywords)
@@ -700,7 +859,8 @@ class DouyinCollector:
                 )
                 video_ids = self.search_keyword(page, keyword)
                 if not video_ids:
-                    self.total_stats["errors"] = int(self.total_stats.get("errors", 0)) + 1
+                    if not self.search_videos:
+                        self.total_stats["errors"] = int(self.total_stats.get("errors", 0)) + 1
                     self._update()
                     continue
                 for video_index, video_id in enumerate(video_ids):
@@ -710,7 +870,10 @@ class DouyinCollector:
                         current_keyword=keyword,
                         message=f"正在读取视频评论：{video_id}",
                     )
-                    records = self.collect_video(context, video_id)
+                    if video_page.is_closed():
+                        video_page = context.new_page()
+                        self._attach_network(video_page)
+                    records = self.collect_video(context, video_id, page=video_page)
                     if records:
                         with db.session() as conn:
                             stats = service.ingest_records(
@@ -722,7 +885,10 @@ class DouyinCollector:
                     self.total_stats["comments_seen"] = int(self.total_stats.get("comments_seen", 0)) + len(records)
                     self._update(
                         progress=self._progress(keyword_index, video_index + 1, keyword_total),
-                        message=f"已完成视频 {self.total_stats['scanned_videos']} 个，累计评论 {self.total_stats['comments_seen']} 条",
+                        message=(
+                            f"已完成视频 {self.total_stats['scanned_videos']} 个，"
+                            f"累计评论 {self.total_stats['comments_seen']} 条"
+                        ),
                     )
                     _sleep(random.uniform(self.delay_min, self.delay_max))
                 _sleep(random.uniform(2.5, 5.0))
@@ -765,7 +931,9 @@ def run_task(task_id: int, log_path: Optional[Path] = None) -> int:
             stats={
                 "progress": 1, "scanned_videos": 0, "comments_seen": 0,
                 "new_leads": 0, "updated_leads": 0, "new_evidence": 0,
-                "skipped": 0, "filtered_region": 0, "errors": 0, "message": "正在启动 Chrome…",
+                "skipped": 0, "filtered_region": 0, "skipped_videos_region": 0,
+                "skipped_videos_dup": 0, "replies_expanded": 0,
+                "errors": 0, "message": "正在启动 Chrome…",
                 "current_keyword": "",
             },
             error="",
@@ -815,12 +983,13 @@ def run_task(task_id: int, log_path: Optional[Path] = None) -> int:
     log(
         f"任务完成：视频 {final_stats.get('scanned_videos', 0)} 个，评论 {final_stats.get('comments_seen', 0)} 条，"
         f"新增线索 {final_stats.get('new_leads', 0)}，更新 {final_stats.get('updated_leads', 0)}，"
-        f"IP 属地筛选跳过 {final_stats.get('filtered_region', 0)} 条。"
+        f"跳过外省视频 {final_stats.get('skipped_videos_region', 0)} 个，跳过重复视频 {final_stats.get('skipped_videos_dup', 0)} 个，"
+        f"展开回复 {final_stats.get('replies_expanded', 0)} 处，IP 属地筛选跳过 {final_stats.get('filtered_region', 0)} 条。"
     )
     return 0
 
 
-def login_helper() -> int:
+def login_helper(wait_close: bool = False) -> int:
     """打开持久化 Chrome 窗口，供用户手动登录抖音并完成验证。"""
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
@@ -828,7 +997,7 @@ def login_helper() -> int:
         print("未安装 Playwright。请先执行：./start.sh install-collector")
         return 1
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    print("正在打开抖音登录窗口…")
+    print("正在打开抖音登录窗口…", flush=True)
     with sync_playwright() as playwright:
         context = playwright.chromium.launch_persistent_context(
             str(PROFILE_DIR), channel="chrome", headless=False, locale="zh-CN",
@@ -841,17 +1010,28 @@ def login_helper() -> int:
         try:
             page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=60000)
         except Exception as exc:
-            print(f"页面加载提示：{exc}")
-        print("")
-        print("1. 请在弹出的 Chrome 窗口中扫码登录抖音。")
-        print("2. 如有安全验证，请按页面提示手动完成。")
-        print("3. 确认能看到正常推荐页后，回到本终端按回车保存登录状态。")
+            print(f"页面加载提示：{exc}", flush=True)
+        if wait_close:
+            print("请在弹出的 Chrome 窗口完成抖音登录，登录成功后直接关闭该 Chrome 窗口即可自动保存。", flush=True)
+            try:
+                while context.pages:
+                    time.sleep(0.6)
+            except (KeyboardInterrupt, Exception):
+                pass
+        else:
+            print("")
+            print("1. 请在弹出的 Chrome 窗口中扫码登录抖音。")
+            print("2. 如有安全验证，请按页面提示手动完成。")
+            print("3. 确认能看到正常推荐页后，回到本终端按回车保存登录状态。")
+            try:
+                input("完成登录后按回车关闭窗口…")
+            except (EOFError, KeyboardInterrupt):
+                pass
         try:
-            input("完成登录后按回车关闭窗口…")
-        except (EOFError, KeyboardInterrupt):
+            context.close()
+        except Exception:
             pass
-        context.close()
-    print("登录状态已保存到本地浏览器配置目录。")
+    print("登录状态已保存到本地浏览器配置目录。", flush=True)
     return 0
 
 
@@ -859,10 +1039,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="抖音公开搜索/评论采集器（单招线索雷达）")
     parser.add_argument("--task-id", type=int, help="执行后台任务 ID")
     parser.add_argument("--login", action="store_true", help="打开浏览器完成抖音登录")
+    parser.add_argument("--wait-close", action="store_true", help="等待登录窗口被手动关闭后再退出（供控制台调用）")
     parser.add_argument("--debug-selectors", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.login:
-        return login_helper()
+        return login_helper(wait_close=args.wait_close)
     if args.task_id:
         return run_task(args.task_id)
     parser.print_help()

@@ -296,6 +296,171 @@ class CoreTests(unittest.TestCase):
             demo = service.create_task(conn, {"mode": "demo", "keywords": ["单招"]})
             self.assertEqual(demo["mode"], "demo")
 
+    def test_p0_platform_user_id_saved_and_backfilled(self) -> None:
+        with db.session() as conn:
+            service.ingest_records(conn, [
+                {"text": "27单招求考纲", "nickname": "同学甲", "author_id": "MS4wLjABAAAA_u1", "author_region": "湖南"},
+                {"text": "27单招求考纲", "nickname": "无ID同学", "author_region": "湖南"},
+            ])
+            leads = {item["nickname"]: item for item in service.list_leads(conn)["items"]}
+            self.assertEqual(leads["同学甲"]["platform_user_id"], "MS4wLjABAAAA_u1")
+            self.assertEqual(leads["无ID同学"]["platform_user_id"], "")
+            # 模拟历史旧库缺失 platform_user_id，验证 init_db 迁移可自动回填
+            conn.execute("UPDATE leads SET platform_user_id = '' WHERE nickname = '同学甲'")
+        db.init_db()
+        with db.session() as conn:
+            row = conn.execute("SELECT platform_user_id FROM leads WHERE nickname = '同学甲'").fetchone()
+            self.assertEqual(row["platform_user_id"], "MS4wLjABAAAA_u1")
+            row_no_id = conn.execute("SELECT platform_user_id FROM leads WHERE nickname = '无ID同学'").fetchone()
+            self.assertEqual(row_no_id["platform_user_id"], "")
+
+    def test_p0_refresh_unclassified_does_not_repeat_on_empty_tags(self) -> None:
+        with db.session() as conn:
+            service.ingest_records(conn, [
+                {"text": "路过看看", "nickname": "普通路人", "author_id": "u_plain_1", "author_region": "湖南"},
+            ])
+            # 当前已是最新 scoring_version，不会反复重算空标签线索
+            self.assertEqual(service.refresh_unclassified(conn), 0)
+            # 模拟旧版 scoring_version 触发一次升级重算，第二次应返回 0
+            db.set_meta(conn, "scoring_version", 1)
+            self.assertEqual(service.refresh_unclassified(conn), 1)
+            self.assertEqual(service.refresh_unclassified(conn), 0)
+
+    def test_p0_create_task_allows_500_comments_and_new_options(self) -> None:
+        with db.session() as conn:
+            task = service.create_task(conn, {
+                "mode": "demo",
+                "keywords": ["湖南单招"],
+                "config": {
+                    "max_videos": 250,
+                    "max_comments": 500,
+                    "sort_type": "2",
+                    "publish_time": "7",
+                    "skip_recent_hours": 12,
+                    "include_replies": False,
+                },
+            })
+            self.assertEqual(task["config"]["max_videos"], 200)
+            self.assertEqual(task["config"]["max_comments"], 500)
+            self.assertEqual(task["config"]["sort_type"], "2")
+            self.assertEqual(task["config"]["publish_time"], "7")
+            self.assertEqual(task["config"]["skip_recent_hours"], 12)
+            self.assertFalse(task["config"]["include_replies"])
+
+    def test_p0_list_keywords_respects_province_scope(self) -> None:
+        with db.session() as conn:
+            service.save_settings(conn, {"only_target_province": False})
+            service.ingest_records(conn, [
+                {"text": "27单招求考纲", "nickname": "湖南同学", "author_id": "kw_hn", "author_region": "湖南", "keyword": "湖南单招"},
+                {"text": "27单招求考纲", "nickname": "广东同学", "author_id": "kw_gd", "author_region": "广东", "keyword": "湖南单招"},
+            ])
+            all_kw = {k["keyword"]: k for k in service.list_keywords(conn)}["湖南单招"]
+            self.assertEqual(all_kw["evidence_count"], 2)
+            self.assertEqual(all_kw["qualified_count"], 2)
+            service.save_settings(conn, {"only_target_province": True})
+            scoped_kw = {k["keyword"]: k for k in service.list_keywords(conn)}["湖南单招"]
+            self.assertEqual(scoped_kw["evidence_count"], 1)
+            self.assertEqual(scoped_kw["qualified_count"], 1)
+
+    def test_p0_cleanup_expired_leads(self) -> None:
+        with db.session() as conn:
+            old_ts = "2020-01-01T00:00:00+00:00"
+            service.ingest_records(conn, [
+                {"text": "666", "nickname": "过期水评", "author_id": "exp_c1", "author_region": "湖南", "captured_at": old_ts},
+                {"text": "666", "nickname": "过期有备注", "author_id": "exp_c2", "author_region": "湖南", "captured_at": old_ts},
+                {"text": "27单招求考纲，湖南有哪些公办学校", "nickname": "过期A类", "author_id": "exp_a1", "author_region": "湖南", "captured_at": old_ts},
+                {"text": "666", "nickname": "近期水评", "author_id": "new_c1", "author_region": "湖南"},
+            ])
+            leads = {item["nickname"]: item for item in service.list_leads(conn)["items"]}
+            service.update_lead(conn, leads["过期有备注"]["id"], {"note": "保留观察"})
+            preview = service.cleanup_expired_leads(conn, dry_run=True)
+            self.assertEqual(preview["count"], 1)
+            result = service.cleanup_expired_leads(conn, dry_run=False)
+            self.assertEqual(result["deleted"], 1)
+            remaining = {item["nickname"] for item in service.list_leads(conn)["items"]}
+            self.assertEqual(remaining, {"过期有备注", "过期A类", "近期水评"})
+
+    def test_p1_hunan_real_world_samples_and_filters(self) -> None:
+        samples = [
+            ("A类，湖南石油化工职业技术学院，学考253", "普高生", "院校选择", ("A", "B")),
+            ("张家界航空这个学校怎么样，B类考生", "中职在校/应届", "院校选择", ("A", "B")),
+            ("老师我们女孩读的职高，航空专业，走单招，有公立学校推荐吗", "家长", "院校选择", ("A",)),
+            ("湖南铁道呢", "未识别", "院校选择", ("A", "B")),
+            ("长沙民政呢", "未识别", "院校选择", ("A", "B")),
+            ("今年中专毕业生，前不久的单招没考上，怎么考全日制大专啊？", "中职往届/社会考生", "报名政策", ("A", "B")),
+        ]
+        for text, expected_persona, expected_need, allowed_grades in samples:
+            with self.subTest(text=text):
+                res = score_lead([{"text": text, "author_region": "湖南", "nickname": "真实考生"}], self.settings)
+                self.assertEqual(res["persona"], expected_persona)
+                self.assertEqual(res["need_type"], expected_need)
+                self.assertIn(res["grade"], allowed_grades)
+                self.assertFalse(res["is_noise"])
+
+        # 资料/规划口令 vs 纯水评
+        for token in ("规划表", "规则表"):
+            res = score_lead([{"text": token, "author_region": "湖南", "nickname": "领资料同学"}], self.settings)
+            self.assertEqual(res["need_type"], "备考资料")
+            self.assertFalse(res["is_noise"])
+        for noise in ("666", "[宕机]", "8888"):
+            res = score_lead([{"text": noise, "author_region": "湖南", "nickname": "水评同学"}], self.settings)
+            self.assertTrue(res["is_noise"])
+            self.assertEqual(res["grade"], "C")
+            self.assertIn("纯互动/水评", res["tags"])
+
+        # 群聊广告与负向劝退降至 C 类
+        spam = score_lead(
+            [{"text": "[群聊] 石油化工酥酥27届单招资料分享👗", "author_region": "湖南", "nickname": "酥酥"}],
+            self.settings,
+        )
+        self.assertEqual(spam["grade"], "C")
+        self.assertIn("疑似营销", spam["tags"])
+
+        neg = score_lead(
+            [{"text": "后悔走单招了，别走单招，早大专毕业了", "author_region": "湖南", "nickname": "往届老生"}],
+            self.settings,
+        )
+        self.assertEqual(neg["grade"], "C")
+        self.assertTrue(any("劝退" in s["label"] for s in neg["signals"]))
+
+    def test_p1_video_context_year_boost_ignores_noise(self) -> None:
+        question = score_lead(
+            [{"text": "怎么单招", "author_region": "湖南", "nickname": "提问同学", "video_title": "2027湖南单招全流程讲解"}],
+            self.settings,
+        )
+        self.assertEqual(question["year_tag"], "2027届")
+        self.assertIn("视频语境·2027届", question["tags"])
+        self.assertIn(question["grade"], ("A", "B"))
+
+        noise = score_lead(
+            [{"text": "666", "author_region": "湖南", "nickname": "纯水评", "video_title": "2027湖南单招全流程讲解"}],
+            self.settings,
+        )
+        self.assertTrue(noise["is_noise"])
+        self.assertEqual(noise["year_tag"], "未提及")
+        self.assertEqual(noise["grade"], "C")
+
+    def test_p1_best_evidence_summary_and_scripts(self) -> None:
+        with db.session() as conn:
+            service.ingest_records(conn, [
+                {
+                    "text": "A类，湖南石油化工职业技术学院，学考253",
+                    "nickname": "多评论同学", "author_id": "multi_u1", "author_region": "湖南",
+                    "video_id": "v1", "captured_at": "2026-12-20T10:00:00+00:00",
+                },
+                {
+                    "text": "1111",
+                    "nickname": "多评论同学", "author_id": "multi_u1", "author_region": "湖南",
+                    "video_id": "v2", "captured_at": "2026-12-21T10:00:00+00:00",
+                },
+            ])
+            listing = service.list_leads(conn)["items"]
+            self.assertEqual(len(listing), 1)
+            self.assertIn("湖南石油化工职业技术学院", listing[0]["latest_text"])
+            detail = service.get_lead(conn, listing[0]["id"])
+            self.assertEqual(len(detail["scripts"]), 2)
+            self.assertIn("湖南石油化工职业技术学院", detail["scripts"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

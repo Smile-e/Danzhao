@@ -119,6 +119,7 @@ CREATE TABLE IF NOT EXISTS leads (
     grade TEXT NOT NULL DEFAULT 'C',
     status TEXT NOT NULL DEFAULT 'new',
     contact_json TEXT NOT NULL DEFAULT '{}',
+    manual_contact_json TEXT NOT NULL DEFAULT '{}',
     has_contact INTEGER NOT NULL DEFAULT 0,
     signals_json TEXT NOT NULL DEFAULT '[]',
     persona TEXT NOT NULL DEFAULT '',
@@ -126,12 +127,27 @@ CREATE TABLE IF NOT EXISTS leads (
     year_tag TEXT NOT NULL DEFAULT '',
     tags_json TEXT NOT NULL DEFAULT '[]',
     is_creator INTEGER NOT NULL DEFAULT 0,
+    manual_creator INTEGER,
+    is_noise INTEGER NOT NULL DEFAULT 0,
+    next_follow_at TEXT NOT NULL DEFAULT '',
+    summary_text TEXT NOT NULL DEFAULT '',
+    summary_video_url TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '',
     first_seen TEXT NOT NULL,
     last_seen TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(platform, data_mode, unique_key)
+);
+
+CREATE TABLE IF NOT EXISTS follow_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    status_from TEXT NOT NULL DEFAULT '',
+    status_to TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    next_follow_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS evidences (
@@ -157,6 +173,10 @@ CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status);
 CREATE INDEX IF NOT EXISTS idx_leads_contact ON leads(has_contact);
 CREATE INDEX IF NOT EXISTS idx_leads_last_seen ON leads(last_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_evidences_lead ON evidences(lead_id);
+CREATE INDEX IF NOT EXISTS idx_evidences_keyword ON evidences(keyword);
+CREATE INDEX IF NOT EXISTS idx_evidences_video ON evidences(video_id);
+CREATE INDEX IF NOT EXISTS idx_evidences_lead_time ON evidences(lead_id, captured_at DESC);
+CREATE INDEX IF NOT EXISTS idx_follow_logs_lead ON follow_logs(lead_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
 """
 
@@ -171,12 +191,29 @@ def init_db() -> None:
             ("need_type", "need_type TEXT NOT NULL DEFAULT ''"),
             ("year_tag", "year_tag TEXT NOT NULL DEFAULT ''"),
             ("tags_json", "tags_json TEXT NOT NULL DEFAULT '[]'"),
+            ("manual_contact_json", "manual_contact_json TEXT NOT NULL DEFAULT '{}'"),
+            ("manual_creator", "manual_creator INTEGER"),
+            ("is_noise", "is_noise INTEGER NOT NULL DEFAULT 0"),
+            ("next_follow_at", "next_follow_at TEXT NOT NULL DEFAULT ''"),
+            ("summary_text", "summary_text TEXT NOT NULL DEFAULT ''"),
+            ("summary_video_url", "summary_video_url TEXT NOT NULL DEFAULT ''"),
         ):
             if column_name not in existing_columns:
                 conn.execute(f"ALTER TABLE leads ADD COLUMN {column_ddl}")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_persona ON leads(persona)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_need ON leads(need_type)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_year ON leads(year_tag)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_noise ON leads(is_noise)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_next_follow ON leads(next_follow_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_evidences_keyword ON evidences(keyword)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_evidences_video ON evidences(video_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_evidences_lead_time ON evidences(lead_id, captured_at DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_follow_logs_lead ON follow_logs(lead_id, created_at DESC)")
+        # 一次性/幂等修复历史 platform_user_id 丢失缺陷
+        conn.execute(
+            "UPDATE leads SET platform_user_id = unique_key "
+            "WHERE platform_user_id = '' AND unique_key NOT LIKE 'name:%'"
+        )
         if conn.execute("SELECT 1 FROM settings WHERE key = 'schema_ready'").fetchone() is None:
             defaults = default_settings()
             for key, value in defaults.items():
@@ -193,12 +230,36 @@ def init_db() -> None:
             conn.execute(
                 "INSERT OR REPLACE INTO settings(key, value) VALUES ('schema_ready', 'true')"
             )
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES ('scoring_version', '2')"
+            )
+
+
+INTERNAL_META_KEYS = {"schema_ready", "scoring_version"}
+
+
+def get_meta(conn: sqlite3.Connection, key: str, default: Any = None) -> Any:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return default
+    try:
+        return json.loads(row["value"])
+    except (TypeError, ValueError):
+        return row["value"]
+
+
+def set_meta(conn: sqlite3.Connection, key: str, value: Any) -> None:
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, json.dumps(value, ensure_ascii=False)),
+    )
 
 
 def get_settings(conn: sqlite3.Connection) -> Dict[str, Any]:
     result = default_settings()
     for row in conn.execute("SELECT key, value FROM settings"):
-        if row["key"] == "schema_ready":
+        if row["key"] in INTERNAL_META_KEYS:
             continue
         try:
             result[row["key"]] = json.loads(row["value"])

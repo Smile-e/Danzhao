@@ -258,6 +258,110 @@ class ApiTests(unittest.TestCase):
         status, overview = self.request("GET", "/api/overview")
         self.assertEqual(overview["kpis"]["excluded_region"], 2)
 
+    def test_p3_crm_manual_contact_follow_logs_filters_and_rescore(self) -> None:
+        today = time.strftime("%Y-%m-%d")
+        status, data = self.request("POST", "/api/import", {"records": [
+            {
+                "text": "A类，湖南石油化工职业技术学院，学考253，机会大吗？",
+                "nickname": "真考生", "author_id": "crm_u_1", "author_region": "湖南",
+                "keyword": "湖南单招学校", "video_id": "crm_v1",
+            },
+            {
+                "text": "666", "nickname": "纯水评号", "author_id": "crm_u_2", "author_region": "湖南",
+                "keyword": "湖南单招", "video_id": "crm_v1",
+            },
+            {
+                "text": "27单招求考纲", "nickname": "某某单招老师", "author_id": "crm_u_3", "author_region": "湖南",
+                "keyword": "湖南单招", "video_id": "crm_v1",
+            },
+        ]})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["new_leads"], 3)
+
+        # 过滤隐藏水评与机构号
+        status, filtered = self.request("GET", "/api/leads?hide_noise=1&hide_creator=1&grade=A,B&sort=last_seen")
+        self.assertEqual(status, 200)
+        self.assertEqual(filtered["total"], 1)
+        lead_id = filtered["items"][0]["id"]
+        self.assertEqual(filtered["items"][0]["platform_user_id"], "crm_u_1")
+
+        # 人工补录联系方式 + 回访提醒 + 跟进记录
+        status, patched = self.request("PATCH", f"/api/leads/{lead_id}", {
+            "status": "contacted",
+            "note": "已私信发送院校分数表",
+            "next_follow_at": today,
+            "manual_contact": {"wechat": "wx_manual_01", "phones": "13912345678"},
+        })
+        self.assertEqual(status, 200)
+        lead = patched["lead"]
+        self.assertTrue(lead["has_contact"])
+        self.assertTrue(lead["has_manual_contact"])
+        self.assertEqual(lead["contact"]["wechat"], ["wx_manual_01"])
+        self.assertEqual(lead["contact"]["phones"], ["13912345678"])
+        self.assertEqual(lead["next_follow_at"], today)
+        self.assertGreaterEqual(len(lead["follow_logs"]), 1)
+        self.assertEqual(len(lead["scripts"]), 2)
+
+        # 全量重算后人工补录联系方式不丢失
+        status, rescore_res = self.request("POST", "/api/leads/rescore", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(rescore_res["rescored"], 3)
+        status, after = self.request("GET", f"/api/leads/{lead_id}")
+        self.assertEqual(after["lead"]["contact"]["wechat"], ["wx_manual_01"])
+        self.assertTrue(after["lead"]["has_contact"])
+
+        # 待回访筛选命中
+        status, due = self.request("GET", "/api/leads?due_follow=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(due["total"], 1)
+        self.assertEqual(due["items"][0]["id"], lead_id)
+
+        # 人工机构纠偏即时重算分数
+        score_before = after["lead"]["score"]
+        status, marked = self.request("PATCH", f"/api/leads/{lead_id}", {"manual_creator": True})
+        self.assertEqual(status, 200)
+        self.assertTrue(marked["lead"]["is_creator"])
+        self.assertLess(marked["lead"]["score"], score_before)
+        status, unmarked = self.request("PATCH", f"/api/leads/{lead_id}", {"manual_creator": False})
+        self.assertEqual(status, 200)
+        self.assertFalse(unmarked["lead"]["is_creator"])
+        self.assertEqual(unmarked["lead"]["score"], score_before)
+
+        # 导出 CSV 与 Excel 包含修复后的用户 ID、合并后手补微信及下次回访
+        status, csv_body, _ = self.request("GET", "/api/leads/export?due_follow=1", raw=True)
+        self.assertEqual(status, 200)
+        csv_text = csv_body.decode("utf-8-sig")
+        self.assertIn("crm_u_1", csv_text)
+        self.assertIn("wx_manual_01", csv_text)
+        self.assertIn("下次回访", csv_text)
+        self.assertIn(today, csv_text)
+
+        status, xlsx_body, _ = self.request("GET", "/api/leads/export.xlsx?due_follow=1", raw=True)
+        self.assertEqual(status, 200)
+        with zipfile.ZipFile(io.BytesIO(xlsx_body)) as wb:
+            sheet1 = wb.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            self.assertIn("crm_u_1", sheet1)
+            self.assertIn("wx_manual_01", sheet1)
+            self.assertIn("下次回访", sheet1)
+
+    def test_p3_cleanup_and_system_cookie_fields_api(self) -> None:
+        status, sys_info = self.request("GET", "/api/system")
+        self.assertEqual(status, 200)
+        self.assertIn("chrome_cookies_exists", sys_info)
+        self.assertIn("chrome_profile_updated_at", sys_info)
+
+        self.request("POST", "/api/import", {"records": [
+            {"text": "666", "nickname": "旧水评", "author_id": "old_1", "author_region": "湖南", "captured_at": "2020-01-01T00:00:00+00:00"},
+        ]})
+        status, preview = self.request("POST", "/api/leads/cleanup-preview", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(preview["count"], 1)
+        status, cleaned = self.request("POST", "/api/leads/cleanup", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(cleaned["deleted"], 1)
+        status, listing = self.request("GET", "/api/leads")
+        self.assertEqual(listing["total"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

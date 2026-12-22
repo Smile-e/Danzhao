@@ -32,6 +32,51 @@ class TaskManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._processes: Dict[int, Tuple[subprocess.Popen, Any]] = {}
+        self._login_process: Optional[subprocess.Popen] = None
+
+    def is_login_open(self) -> bool:
+        with self._lock:
+            return self._login_process is not None and self._login_process.poll() is None
+
+    def launch_login(self) -> Dict[str, Any]:
+        import importlib.util
+        if importlib.util.find_spec("playwright") is None:
+            raise service.ServiceError("尚未安装 Playwright，请先在终端运行 ./start.sh install-collector")
+        with self._lock:
+            if self._login_process is not None and self._login_process.poll() is None:
+                raise service.ServiceError("抖音登录窗口已打开，请在弹出的 Chrome 中完成登录")
+            with db.session() as conn:
+                active_real = conn.execute(
+                    "SELECT id FROM tasks WHERE mode = 'real' AND status IN ('queued', 'running', 'stopping') LIMIT 1"
+                ).fetchone()
+                if active_real:
+                    raise service.ServiceError(f"真实采集任务 #{active_real['id']} 正在使用浏览器，请等待结束后再登录")
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            existing_pythonpath = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = str(ROOT) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+            log_path = LOG_DIR / "login.log"
+            log_file = open(log_path, "ab", buffering=0)
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "collector.douyin_collector", "--login", "--wait-close"],
+                    cwd=str(ROOT), stdout=log_file, stderr=subprocess.STDOUT, env=env,
+                    start_new_session=True,
+                )
+            except Exception:
+                log_file.close()
+                raise service.ServiceError("无法启动 Chrome 登录窗口")
+            self._login_process = proc
+
+            def _watch_login(p: subprocess.Popen, fh: Any) -> None:
+                p.wait()
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_watch_login, args=(proc, log_file), daemon=True).start()
+        return {"ok": True, "pid": proc.pid, "message": "已打开 Chrome 登录窗口，扫码登录后直接关闭该窗口即可保存"}
 
     def launch(self, task_id: int) -> Dict[str, Any]:
         with self._lock:
@@ -160,7 +205,8 @@ class TaskManager:
                 conn, task_id, status="queued", finished=False,
                 stats={"progress": 0, "scanned_videos": 0, "comments_seen": 0,
                        "new_leads": 0, "updated_leads": 0, "new_evidence": 0,
-                       "skipped": 0, "filtered_region": 0, "errors": 0,
+                       "skipped": 0, "filtered_region": 0, "skipped_videos_region": 0,
+                       "skipped_videos_dup": 0, "replies_expanded": 0, "errors": 0,
                        "message": "重新进入队列"},
                 error="", started=True,
             )
@@ -173,6 +219,7 @@ class TaskManager:
     def shutdown(self) -> None:
         with self._lock:
             entries = list(self._processes.items())
+            login_proc = self._login_process
         for _, (process, log_file) in entries:
             if process.poll() is None:
                 try:
@@ -181,6 +228,11 @@ class TaskManager:
                     pass
             try:
                 log_file.close()
+            except Exception:
+                pass
+        if login_proc is not None and login_proc.poll() is None:
+            try:
+                login_proc.terminate()
             except Exception:
                 pass
 
@@ -298,6 +350,14 @@ class RadarHandler(BaseHTTPRequestHandler):
             import importlib.util
             from app import __version__
             from app.config import DATA_DIR, PROFILE_DIR
+            cookies_candidates = [PROFILE_DIR / "Default" / "Cookies", PROFILE_DIR / "Cookies"]
+            cookies_path = next((p for p in cookies_candidates if p.exists()), None)
+            profile_updated = ""
+            if cookies_path is not None:
+                try:
+                    profile_updated = datetime.fromtimestamp(cookies_path.stat().st_mtime).astimezone().isoformat(timespec="seconds")
+                except OSError:
+                    profile_updated = ""
             self._json({
                 "ok": True,
                 "version": __version__,
@@ -305,9 +365,15 @@ class RadarHandler(BaseHTTPRequestHandler):
                 "platform": platform.system(),
                 "playwright_installed": importlib.util.find_spec("playwright") is not None,
                 "chrome_profile_exists": PROFILE_DIR.exists(),
+                "chrome_cookies_exists": cookies_path is not None,
+                "chrome_profile_updated_at": profile_updated,
+                "login_window_open": self.manager.is_login_open(),
                 "data_dir": str(DATA_DIR),
                 "db_path": str(db.DB_PATH),
             })
+            return
+        if method == "POST" and path == "/api/system/login":
+            self._json(self.manager.launch_login())
             return
         if method == "GET" and path == "/api/overview":
             with db.session() as conn:
@@ -367,6 +433,21 @@ class RadarHandler(BaseHTTPRequestHandler):
                 raise service.ServiceError("ids 必须是列表")
             with db.session() as conn:
                 result = service.bulk_leads(conn, ids, str(payload.get("action") or ""), payload.get("value"))
+            self._json({"ok": True, **result})
+            return
+        if method == "POST" and path == "/api/leads/rescore":
+            with db.session() as conn:
+                rescored = service.rescore_all(conn)
+            self._json({"ok": True, "rescored": rescored})
+            return
+        if method == "POST" and path == "/api/leads/cleanup-preview":
+            with db.session() as conn:
+                result = service.cleanup_expired_leads(conn, dry_run=True)
+            self._json({"ok": True, **result})
+            return
+        if method == "POST" and path == "/api/leads/cleanup":
+            with db.session() as conn:
+                result = service.cleanup_expired_leads(conn, dry_run=False)
             self._json({"ok": True, **result})
             return
         if method == "GET" and path == "/api/keywords":
@@ -504,9 +585,12 @@ class RadarHandler(BaseHTTPRequestHandler):
         data_mode = query.get("data_mode")
         if data_mode not in ("real", "demo"):
             data_mode = None
+        raw_grade = query.get("grade") or ""
+        valid_grades = [g.strip().upper() for g in raw_grade.split(",") if g.strip().upper() in ("A", "B", "C")]
+        grade_param = ",".join(dict.fromkeys(valid_grades)) if valid_grades else None
         filters: Dict[str, Any] = {
             "query": query.get("q") or None,
-            "grade": query.get("grade") if query.get("grade") in ("A", "B", "C") else None,
+            "grade": grade_param,
             "status": query.get("status") if query.get("status") in service.VALID_STATUSES else None,
             "region": query.get("region") or None,
             "keyword": query.get("keyword") or None,
@@ -516,10 +600,14 @@ class RadarHandler(BaseHTTPRequestHandler):
             "persona": query.get("persona") or None,
             "need_type": query.get("need_type") or None,
             "year_tag": query.get("year_tag") or None,
+            "hide_noise": query.get("hide_noise") if query.get("hide_noise") in ("1", "true") else None,
+            "hide_creator": query.get("hide_creator") if query.get("hide_creator") in ("1", "true") else None,
+            "due_follow": query.get("due_follow") if query.get("due_follow") in ("1", "true") else None,
         }
         if not for_export:
+            allowed_sorts = ("score", "last_seen", "created_at", "next_follow")
             filters.update({
-                "sort": query.get("sort") if query.get("sort") in ("score", "last_seen", "created_at") else "score",
+                "sort": query.get("sort") if query.get("sort") in allowed_sorts else "score",
                 "page": self._int_param(query, "page", 1) or 1,
                 "page_size": self._int_param(query, "page_size", 20) or 20,
             })

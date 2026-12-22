@@ -19,20 +19,29 @@
     settings: { eyebrow: "SYSTEM SETTINGS", title: "系统设置", subtitle: "调整目标届别、识别阈值与采集参数，管理本地数据和运行环境。" },
   };
 
+  const emptyFilters = () => ({
+    q: "", grade: "", status: "", data_mode: "", has_contact: "",
+    persona: "", need_type: "", year_tag: "", region: "", keyword: "",
+    hide_noise: "", hide_creator: "", due_follow: "",
+  });
+
   const state = {
     view: "leads",
     overview: null,
     system: null,
-    filters: { q: "", grade: "", status: "", data_mode: "", has_contact: "", persona: "", need_type: "", year_tag: "" },
-    leads: { items: [], total: 0, page: 1, pages: 1, page_size: 10, selected: new Set() },
+    quickView: "all",
+    filters: emptyFilters(),
+    leads: { items: [], total: 0, page: 1, pages: 1, page_size: 20, sort: "score", selected: new Set() },
     keywords: [],
     suggestions: [],
     tasks: [],
     taskPollTimer: null,
+    hadActiveTask: false,
     selectedTaskKeywords: new Set(),
     extraTaskKeywords: [],
     taskSelectionInitialized: false,
     currentLead: null,
+    manualContactOpen: false,
     pendingConfirm: null,
     filterDebounce: null,
   };
@@ -42,6 +51,15 @@
     return String(value == null ? "" : value).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
   }
   function pad(value) { return String(value).padStart(2, "0"); }
+  function localTodayStr() {
+    const now = new Date();
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  }
+  function addDaysStr(days) {
+    const date = new Date();
+    date.setDate(date.getDate() + days);
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  }
   function validDate(value) {
     const date = value ? new Date(value) : null;
     return date && !Number.isNaN(date.getTime()) ? date : null;
@@ -75,16 +93,8 @@
     return `${Math.floor(seconds / 3600)} 小时 ${Math.floor((seconds % 3600) / 60)} 分`;
   }
 
-  const AVATAR_PALETTE = [["#1d8a72", "#4cc19d"], ["#4d73b8", "#83a9eb"], ["#ae772f", "#e4b05f"], ["#7858a1", "#b28ed4"], ["#b45f5b", "#e7958d"], ["#377f6b", "#76c2aa"], ["#6a7d45", "#a6bd6c"]];
-  function avatarStyle(name) {
-    const text = String(name || "?");
-    let hash = 0;
-    for (let i = 0; i < text.length; i += 1) hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
-    const pair = AVATAR_PALETTE[hash % AVATAR_PALETTE.length];
-    return `background:linear-gradient(145deg,${pair[0]},${pair[1]})`;
-  }
   function avatarHtml(name) {
-    return `<div class="avatar" style="${avatarStyle(name)}">${esc(String(name || "?").trim().slice(0, 1).toUpperCase() || "?")}</div>`;
+    return `<div class="avatar" aria-hidden="true">${esc(String(name || "?").trim().slice(0, 1).toUpperCase() || "?")}</div>`;
   }
 
   async function api(path, options = {}) {
@@ -141,9 +151,17 @@
   }
 
   // ---------- 导航与总览 ----------
-  function updateLiveDot() {
+  function hasActiveTasks() {
     const tasks = state.tasks.length ? state.tasks : ((state.overview && state.overview.tasks) || []);
-    $("#navLiveDot").classList.toggle("hidden", !tasks.some((task) => TASK_ACTIVE.has(task.status)));
+    return tasks.some((task) => TASK_ACTIVE.has(task.status));
+  }
+  function updateLiveDot() {
+    const active = hasActiveTasks();
+    $("#navLiveDot").classList.toggle("hidden", !active);
+    if (active) {
+      state.hadActiveTask = true;
+      scheduleTaskPoll();
+    }
   }
 
   async function switchView(view) {
@@ -153,11 +171,13 @@
     $$(".nav-item").forEach((item) => item.classList.toggle("active", item.dataset.view === view));
     $$(".view").forEach((section) => section.classList.toggle("active", section.id === `view-${view}`));
     const meta = VIEW_META[view];
-    $("#pageEyebrow").textContent = meta.eyebrow; $("#pageTitle").textContent = meta.title; $("#pageSubtitle").textContent = meta.subtitle;
+    const eyebrow = $("#pageEyebrow");
+    if (eyebrow) eyebrow.textContent = meta.eyebrow;
+    $("#pageTitle").textContent = meta.title; $("#pageSubtitle").textContent = meta.subtitle;
     try {
       if (view === "leads") await Promise.all([loadOverview(), loadLeads(state.leads.page || 1)]);
       else if (view === "keywords") await loadKeywords();
-      else if (view === "tasks") { await Promise.all([loadKeywords(), loadSystem(), loadTasks()]); renderTaskModeHint(); syncTaskIpFilter(); }
+      else if (view === "tasks") { await Promise.all([loadKeywords(), loadSystem(), loadTasks()]); renderTaskModeHint(); syncTaskIpFilter(); scheduleTaskPoll(); }
       else if (view === "settings") await Promise.all([loadSystem(), loadSettings()]);
     } catch (error) { showError(error); }
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -167,28 +187,31 @@
     state.overview = await api("/api/overview");
     renderOverview();
   }
-  function renderBars(container, items, valueKey, emptyText) {
+  function renderClickableBars(container, items, labelKey, valueKey, filterKey, activeValue, emptyText) {
     if (!items || !items.length) { container.innerHTML = `<div class="bars-empty">${emptyText}</div>`; return; }
     const top = items.slice(0, 6);
     const max = Math.max(...top.map((item) => Number(item[valueKey] || 0)), 1);
     container.innerHTML = top.map((item) => {
-      const count = Number(item[valueKey] || 0), width = Math.max(6, Math.round((count / max) * 100)), label = item.region || item.keyword || "未标记";
-      return `<div class="bar-row" title="${esc(label)}：${count} 条"><span class="name">${esc(label)}</span><span class="track"><span class="fill" style="width:${width}%"></span></span><span class="count">${count}</span></div>`;
-    }).join("");
-  }
-  function renderClassBars(container, items, filterKey, activeValue, emptyText) {
-    if (!items || !items.length) { container.innerHTML = `<div class="bars-empty">${emptyText}</div>`; return; }
-    const max = Math.max(...items.map((item) => Number(item.count || 0)), 1);
-    container.innerHTML = items.map((item) => {
-      const label = item.name || "未标记", count = Number(item.count || 0);
+      const label = item[labelKey] || "未标记";
+      const count = Number(item[valueKey] || 0);
       const width = Math.max(6, Math.round((count / max) * 100));
       const active = activeValue === label ? " active" : "";
-      return `<div class="bar-row${active}" data-filter-key="${filterKey}" data-filter-value="${esc(label)}" title="点击筛选：${esc(label)}（${count} 条）">
+      return `<button type="button" class="bar-row clickable${active}" data-filter-key="${filterKey}" data-filter-value="${esc(label)}" title="点击筛选：${esc(label)}（${count} 条）">
         <span class="name">${esc(label)}</span>
         <span class="track"><span class="fill" style="width:${width}%"></span></span>
         <span class="count">${count}</span>
-      </div>`;
+      </button>`;
     }).join("");
+  }
+  function syncKpiActiveState() {
+    $$("[data-kpi-action]").forEach((card) => {
+      const action = card.dataset.kpiAction;
+      const active =
+        (action === "grade_a" && state.filters.grade === "A") ||
+        (action === "contact" && state.filters.has_contact === "1") ||
+        (action === "today" && state.leads.sort === "created_at");
+      card.classList.toggle("active", active);
+    });
   }
   function renderOverview() {
     const data = state.overview;
@@ -202,25 +225,35 @@
     $("#kpiA").innerHTML = `${k.grade_a}<span class="unit">条</span>`;
     $("#kpiASub").innerHTML = `A 类占比 <strong>${total ? Math.round((k.grade_a / total) * 100) : 0}%</strong> · B 类 ${k.grade_b} 条`;
     $("#kpiContact").innerHTML = `${k.contact_count}<span class="unit">条</span>`;
-    $("#kpiContactSub").textContent = "留下公开联系方式的线索";
+    $("#kpiContactSub").textContent = "含公开评论提取与人工补录";
     $("#kpiToday").innerHTML = `${k.today_new}<span class="unit">条</span>`;
-    $("#kpiTodaySub").textContent = `累计评论证据 ${k.evidences} 条`;
+    const dueCount = Number(k.due_follow || 0);
+    $("#kpiTodaySub").innerHTML = dueCount > 0
+      ? `累计证据 ${k.evidences} 条 · 待回访 <strong>${dueCount}</strong>`
+      : `累计评论证据 ${k.evidences} 条`;
     const pctA = total ? Math.round((k.grade_a / total) * 100) : 0, pctB = total ? (k.grade_b / total) * 100 : 0, pctC = total ? (k.grade_c / total) * 100 : 0;
     $("#gradeBig").textContent = `${pctA}%`; $("#gradeBarA").style.width = `${pctA}%`; $("#gradeBarB").style.width = `${pctB}%`; $("#gradeBarC").style.width = `${pctC}%`;
     $("#gradeLegendA").textContent = k.grade_a; $("#gradeLegendB").textContent = k.grade_b; $("#gradeLegendC").textContent = k.grade_c;
     $("#gradeConvert").textContent = k.converted; $("#gradeEvidence").textContent = k.evidences;
-    renderBars($("#regionBars"), data.regions, "count", "暂无地域数据");
-    renderBars($("#keywordBars"), data.keywords, "count", "暂无来源数据");
-    renderClassBars($("#personaBars"), data.personas || [], "persona", state.filters.persona, "暂无分类数据");
-    renderClassBars($("#needBars"), data.needs || [], "need_type", state.filters.need_type, "暂无需求分类");
-    renderClassBars($("#yearBars"), data.years || [], "year_tag", state.filters.year_tag, "暂无年份数据");
+
+    renderClickableBars($("#regionBars"), data.regions, "region", "count", "region", state.filters.region, "暂无地域数据");
+    renderClickableBars($("#keywordBars"), data.keywords, "keyword", "count", "keyword", state.filters.keyword, "暂无来源数据");
+    renderClickableBars($("#personaBars"), data.personas || [], "name", "count", "persona", state.filters.persona, "暂无分类数据");
+    renderClickableBars($("#needBars"), data.needs || [], "name", "count", "need_type", state.filters.need_type, "暂无需求分类");
+    renderClickableBars($("#yearBars"), data.years || [], "name", "count", "year_tag", state.filters.year_tag, "暂无年份数据");
+
     const settings = data.settings || {};
+    const targetLabel = `${settings.target_year || 2027}届`;
+    $("#quickPriorityCount").textContent = Number(k.priority_new || 0);
+    $("#quickContactCount").textContent = Number(k.contact_count || 0);
+    $("#quickDueCount").textContent = dueCount;
+    $("#quickYearLabel").textContent = targetLabel;
+
     const taskProvince = $("#taskIpProvince");
     if (taskProvince) taskProvince.textContent = settings.province || "湖南";
     const setOnlyProvinceName = $("#setOnlyProvinceName");
     if (setOnlyProvinceName) setOnlyProvinceName.textContent = settings.province || "湖南";
     const yearSelect = $("#filterYear");
-    const targetLabel = `${settings.target_year || 2027}届`;
     yearSelect.innerHTML = [["", "全部年份"], [targetLabel, targetLabel], ["其他年份", "其他年份"], ["未提及", "未提及"]]
       .map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join("");
     if (![targetLabel, "其他年份", "未提及"].includes(state.filters.year_tag)) state.filters.year_tag = "";
@@ -235,6 +268,7 @@
         ? `当前全部为内置演示数据（${k.demo} 条），用于体验完整流程，不代表真实用户。`
         : `当前包含 ${k.demo} 条演示线索（共 ${total} 条），仅用于体验流程，不代表真实用户。`;
     } else banner.classList.add("hidden");
+    syncKpiActiveState();
     updateLiveDot();
   }
 
@@ -247,9 +281,71 @@
   }
   function hasActiveFilters() { return Object.values(state.filters).some((value) => value !== ""); }
 
+  function syncFilterControls() {
+    $("#filterQuery").value = state.filters.q || "";
+    $("#filterGrade").value = state.filters.grade || "";
+    $("#filterPersona").value = state.filters.persona || "";
+    $("#filterNeed").value = state.filters.need_type || "";
+    $("#filterYear").value = state.filters.year_tag || "";
+    $("#filterStatus").value = state.filters.status || "";
+    $("#filterMode").value = state.filters.data_mode || "";
+    $("#filterContact").value = state.filters.has_contact || "";
+    $("#toggleCleanMode").checked = state.filters.hide_noise === "1" && state.filters.hide_creator === "1";
+    $("#filterSort").value = state.leads.sort || "score";
+    $("#filterPageSize").value = String(state.leads.page_size || 20);
+    $$(".quick-tab", $("#quickTabs")).forEach((tab) => {
+      tab.classList.toggle("active", tab.dataset.quick === state.quickView);
+    });
+    renderActiveFilterChips();
+    syncKpiActiveState();
+  }
+
+  function renderActiveFilterChips() {
+    const holder = $("#activeFilterChips");
+    const chips = [];
+    if (state.filters.region) chips.push({ key: "region", label: `地域：${state.filters.region}` });
+    if (state.filters.keyword) chips.push({ key: "keyword", label: `关键词：${state.filters.keyword}` });
+    if (state.filters.due_follow === "1") chips.push({ key: "due_follow", label: "今日及逾期应回访" });
+    if (state.filters.hide_creator === "1" && state.filters.hide_noise !== "1") chips.push({ key: "hide_creator", label: "排除机构号" });
+    if (!chips.length) {
+      holder.classList.add("hidden");
+      holder.innerHTML = "";
+      return;
+    }
+    holder.classList.remove("hidden");
+    holder.innerHTML = `<span>当前叠加筛选：</span>` + chips.map(
+      (chip) => `<span class="active-chip">${esc(chip.label)}<button type="button" data-clear-chip="${chip.key}" title="移除">×</button></span>`
+    ).join("");
+  }
+
+  function applyQuickView(mode) {
+    const cleanOn = $("#toggleCleanMode").checked;
+    state.quickView = mode;
+    state.filters = emptyFilters();
+    if (cleanOn) {
+      state.filters.hide_noise = "1";
+      state.filters.hide_creator = "1";
+    }
+    const targetYear = (state.overview && state.overview.settings && state.overview.settings.target_year) || 2027;
+    if (mode === "priority") {
+      state.filters.grade = "A,B";
+      state.filters.status = "new";
+      state.filters.hide_creator = "1";
+    } else if (mode === "target_year") {
+      state.filters.year_tag = `${targetYear}届`;
+    } else if (mode === "contact") {
+      state.filters.has_contact = "1";
+    } else if (mode === "due_follow") {
+      state.filters.due_follow = "1";
+      state.leads.sort = "next_follow";
+    }
+    syncFilterControls();
+    loadLeads(1).then(() => { if (state.overview) renderOverview(); }).catch(showError);
+  }
+
   async function loadLeads(page = 1) {
     const targetPage = Math.max(1, Number(page) || 1);
-    const params = buildFilterParams({ page: targetPage, page_size: state.leads.page_size, sort: "score" });
+    const params = buildFilterParams({ page: targetPage, page_size: state.leads.page_size, sort: state.leads.sort });
     const data = await api(`/api/leads?${params.toString()}`);
     state.leads = { ...state.leads, items: data.items, total: data.total, page: data.page, pages: data.pages, selected: new Set() };
     if (data.total > 0 && data.page > data.pages) return loadLeads(data.pages);
@@ -272,8 +368,10 @@
     const contacts = contactLines(lead.contact || {});
     const contactHtml = contacts.length
       ? contacts.map((line) => `<div class="contact-line"><span class="kind">${line.kind}</span><span class="val" title="${esc(line.value)}">${esc(line.value)}</span></div>`).join("")
+        + (lead.has_manual_contact ? `<span class="mini-tag manual">含手补</span>` : "")
       : `<span class="no-contact">未留联系方式</span>`;
-    const videoLink = lead.latest_video_url ? `<a href="${esc(lead.latest_video_url)}" target="_blank" rel="noopener noreferrer" style="color:var(--green);text-decoration:none;font-weight:600">原视频 ${icon("external")}</a>` : "";
+    const videoLink = lead.latest_video_url ? `<a href="${esc(lead.latest_video_url)}" target="_blank" rel="noopener noreferrer">原视频 ${icon("external")}</a>` : "";
+    const profileInline = lead.profile_url ? `<a class="profile-inline" href="${esc(lead.profile_url)}" target="_blank" rel="noopener noreferrer" title="直接打开抖音主页">主页 ${icon("external")}</a>` : "";
     const persona = lead.persona || "未识别", need = lead.need_type || "其他", yearTag = lead.year_tag || "未提及";
     const personaClass = persona === "未识别" ? "plain" : "persona";
     const needClass = need === "其他" ? "plain" : "need";
@@ -283,15 +381,21 @@
       <span class="profile-tag ${needClass}">${esc(need)}</span>
       <span class="profile-tag ${yearClass}">${esc(yearTag)}</span>
     </div><div class="classify-advice" title="${esc(lead.advice || "")}">${esc(lead.advice || "")}</div></div>`;
+    let followBadge = "";
+    if (lead.next_follow_at && !["converted", "invalid"].includes(lead.status)) {
+      const dateStr = lead.next_follow_at.slice(0, 10);
+      const isDue = dateStr <= localTodayStr();
+      followBadge = `<div class="follow-badge-row"><span class="mini-tag ${isDue ? "due" : "upcoming"}">${isDue ? "待回访" : "回访"} ${esc(dateStr.slice(5))}</span></div>`;
+    }
     return `<tr data-lead-id="${lead.id}">
       <td><input type="checkbox" class="lead-check" data-id="${lead.id}" aria-label="选择 ${esc(lead.nickname)}" ${state.leads.selected.has(lead.id) ? "checked" : ""}></td>
-      <td><div class="user-cell">${avatarHtml(lead.nickname)}<div style="min-width:0"><div class="nick" title="${esc(lead.nickname)}">${esc(lead.nickname)}</div><div class="meta"><span>${esc(lead.region || "地域未知")}</span>${lead.data_mode === "demo" ? `<span class="mini-tag demo">演示</span>` : ""}${lead.is_creator ? `<span class="mini-tag creator">创作者</span>` : ""}</div></div></div></td>
+      <td><div class="user-cell">${avatarHtml(lead.nickname)}<div style="min-width:0"><div class="nick" title="${esc(lead.nickname)}">${esc(lead.nickname)}</div><div class="meta"><span>${esc(lead.region || "地域未知")}</span>${profileInline}${lead.data_mode === "demo" ? `<span class="mini-tag demo">演示</span>` : ""}${lead.is_creator ? `<span class="mini-tag creator">机构</span>` : ""}${lead.is_noise ? `<span class="mini-tag noise">水评</span>` : ""}</div></div></div></td>
       <td><div class="score-cell"><div class="score-line"><span class="score-num">${lead.score}</span><span class="grade-pill grade-${lead.grade}">${lead.grade} · ${GRADE[lead.grade]?.label || ""}</span></div><div class="score-reasons">${signalChips(lead.signals, 2)}</div></div></td>
       <td>${classifyHtml}</td>
       <td><div class="comment-cell"><div class="comment-text" title="${esc(lead.latest_text || "")}">${esc(lead.latest_text || "暂无评论正文")}</div><div class="comment-meta"><span class="kw-chip">${esc(lead.source_keyword || "未标记关键词")}</span><span>${lead.evidence_count || 0} 条证据</span>${videoLink}</div></div></td>
       <td><div class="contact-cell">${contactHtml}</div></td>
-      <td><select class="status-select s-${lead.status}" data-status-select="${lead.id}" aria-label="跟进状态">${statusOptions(lead.status)}</select></td>
-      <td><div class="time-cell" title="${esc(fmtDateTime(lead.last_seen))}">${esc(fmtRelative(lead.last_seen))}<div style="color:var(--muted-2);font-size:10.5px">${esc(fmtDate(lead.last_seen))}</div></div></td>
+      <td><select class="status-select s-${lead.status}" data-status-select="${lead.id}" aria-label="跟进状态">${statusOptions(lead.status)}</select>${followBadge}</td>
+      <td><div class="time-cell" title="${esc(fmtDateTime(lead.last_seen))}">${esc(fmtRelative(lead.last_seen))}<div class="time-sub">${esc(fmtDate(lead.last_seen))}</div></div></td>
       <td><button class="row-action" type="button" data-open-lead="${lead.id}">详情 ${icon("arrow")}</button></td></tr>`;
   }
   function paginationNumbers(current, total) {
@@ -335,22 +439,24 @@
   }
   async function updateLeadStatus(leadId, status) {
     try {
-      await api(`/api/leads/${leadId}`, { method: "PATCH", body: { status } });
+      const data = await api(`/api/leads/${leadId}`, { method: "PATCH", body: { status } });
       const item = state.leads.items.find((lead) => lead.id === leadId);
       if (item) item.status = status;
       const select = $(`[data-status-select="${leadId}"]`, $("#leadTableBody"));
       if (select) select.className = `status-select s-${status}`;
       if (state.currentLead && state.currentLead.id === leadId) {
-        state.currentLead.status = status;
-        const drawerSelect = $("#drawerStatus"); if (drawerSelect) drawerSelect.value = status;
+        state.currentLead = data.lead;
+        renderLeadDrawer(data.lead);
       }
       toast(`已更新为「${STATUS[status].label}」`);
       loadOverview().catch(() => {});
     } catch (error) { showError(error); loadLeads(state.leads.page).catch(() => {}); }
   }
   function resetLeadFilters() {
-    state.filters = { q: "", grade: "", status: "", data_mode: "", has_contact: "", persona: "", need_type: "", year_tag: "" };
-    ["filterQuery", "filterGrade", "filterPersona", "filterNeed", "filterYear", "filterStatus", "filterMode", "filterContact"].forEach((id) => { $(`#${id}`).value = ""; });
+    state.quickView = "all";
+    state.filters = emptyFilters();
+    state.leads.sort = "score";
+    syncFilterControls();
     loadLeads(1).then(() => { if (state.overview) renderOverview(); }).catch(showError);
   }
   function exportFiltered() {
@@ -364,30 +470,76 @@
     toast("正在生成 Excel：线索明细 + 分类统计");
   }
 
-  // ---------- 线索详情 ----------
+  // ---------- 线索详情抽屉 ----------
   function openDrawer() {
     $("#drawerOverlay").classList.add("open"); $("#leadDrawer").classList.add("open");
     $("#leadDrawer").setAttribute("aria-hidden", "false"); document.body.style.overflow = "hidden";
   }
   function closeDrawer() {
     $("#drawerOverlay").classList.remove("open"); $("#leadDrawer").classList.remove("open");
-    $("#leadDrawer").setAttribute("aria-hidden", "true"); document.body.style.overflow = ""; state.currentLead = null;
+    $("#leadDrawer").setAttribute("aria-hidden", "true"); document.body.style.overflow = "";
+    state.currentLead = null;
+    state.manualContactOpen = false;
+  }
+  function currentLeadIndex() {
+    if (!state.currentLead) return -1;
+    return state.leads.items.findIndex((item) => item.id === state.currentLead.id);
+  }
+  function navigateDrawer(delta) {
+    const idx = currentLeadIndex();
+    if (idx < 0) return;
+    const nextIdx = idx + delta;
+    if (nextIdx < 0 || nextIdx >= state.leads.items.length) return;
+    openLead(state.leads.items[nextIdx].id);
   }
   function renderLeadDrawer(lead) {
     const contactItems = [];
     ["phones", "wechat", "qq"].forEach((kind) => (lead.contact?.[kind] || []).forEach((value) => contactItems.push({ kind: kind === "phones" ? "手机号" : kind === "wechat" ? "微信号" : "QQ", value })));
     const contactsHtml = contactItems.length
       ? `<div class="contact-grid">${contactItems.map((item) => `<div class="contact-box"><span class="kind">${item.kind}</span><span class="val">${esc(item.value)}</span><button type="button" data-copy-text="${esc(item.value)}" title="复制">${icon("copy")}</button></div>`).join("")}</div>`
-      : `<div class="empty-note">该用户暂未在公开评论中留下手机号、微信号或 QQ。可以先在抖音内通过主页或评论互动。</div>`;
+      : `<div class="empty-note">该用户暂未在公开评论中留下联系方式。可在抖音互动拿到微信号后点击右上角“补录联系”。</div>`;
+    const mc = lead.manual_contact || { phones: [], wechat: [], qq: [] };
+    const manualFormHtml = `<div class="manual-contact-form ${state.manualContactOpen ? "" : "hidden"}" id="manualContactForm">
+      <div class="manual-contact-grid">
+        <input id="mcPhone" placeholder="手机号（多个用逗号分隔）" value="${esc((mc.phones || []).join(", "))}">
+        <input id="mcWechat" placeholder="微信号" value="${esc((mc.wechat || []).join(", "))}">
+        <input id="mcQQ" placeholder="QQ 号" value="${esc((mc.qq || []).join(", "))}">
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:6px">
+        <button class="btn ghost xs" type="button" id="btnCancelManualContact">取消</button>
+        <button class="btn primary xs" type="button" id="btnSaveManualContact">${icon("check")}保存补录</button>
+      </div>
+    </div>`;
+
     const positives = (lead.signals || []).filter((signal) => signal.points > 0).slice(0, 4);
     const summaryText = positives.length ? `命中：${positives.map((signal) => signal.label).join("、")}` : "暂未命中明显意向信号，可结合评论原文人工判断。";
     const signalsHtml = (lead.signals || []).map((signal) => `<span class="signal-chip ${signal.kind === "negative" ? "neg" : ""}">${esc(signal.label)} <b>${signal.points > 0 ? "+" : ""}${signal.points}</b></span>`).join("") || `<span class="empty-note">暂无评分依据</span>`;
+    const scriptsHtml = (lead.scripts || []).map((script) => `
+      <div class="script-box">
+        <div class="script-head">
+          <span class="script-kind">${icon("message")}${esc(script.title)}</span>
+          <button class="btn soft xs" type="button" data-copy-text="${esc(script.text)}">${icon("copy")}复制话术</button>
+        </div>
+        <p class="script-text">${esc(script.text)}</p>
+      </div>`).join("") || `<div class="empty-note">暂无可用话术</div>`;
+
     const evidenceHtml = (lead.evidences || []).map((item) => {
       const link = item.video_url ? `<a class="ev-link" href="${esc(item.video_url)}" target="_blank" rel="noopener noreferrer">${icon("external")}${esc(item.video_title || "查看原视频")}</a>` : `<span class="empty-note">${item.video_title ? esc(item.video_title) : "未记录视频链接"}</span>`;
       return `<div class="evidence-card"><div class="ev-head"><span class="kw-chip">${esc(item.keyword || "未标记关键词")}</span><span>${esc(fmtDateTime(item.captured_at))}</span>${item.author_region ? `<span>· ${esc(item.author_region)}</span>` : ""}${item.like_count ? `<span>· ${item.like_count} 赞</span>` : ""}</div><p class="ev-text">${esc(item.text)}</p><div class="ev-foot">${link}</div></div>`;
     }).join("") || `<div class="empty-note">暂无评论证据</div>`;
+
+    const followLogsHtml = (lead.follow_logs || []).length
+      ? `<div class="log-timeline">${lead.follow_logs.map((entry) => {
+        const transition = entry.status_from && entry.status_to && entry.status_from !== entry.status_to
+          ? `${STATUS[entry.status_from]?.label || entry.status_from} → ${STATUS[entry.status_to]?.label || entry.status_to}`
+          : (STATUS[entry.status_to]?.label || "记录更新");
+        return `<div class="log-item"><div class="log-item-head"><span>${esc(transition)}${entry.next_follow_at ? ` · 回访 ${esc(entry.next_follow_at)}` : ""}</span><span>${esc(fmtDateTime(entry.created_at))}</span></div>${entry.content ? `<div class="log-item-body">${esc(entry.content)}</div>` : ""}</div>`;
+      }).join("")}</div>`
+      : "";
+
     const modeTag = lead.data_mode === "demo" ? `<span class="mini-tag demo">演示数据</span>` : `<span class="mini-tag">真实数据</span>`;
     const creatorTag = lead.is_creator ? `<span class="mini-tag creator">创作者 / 机构号</span>` : "";
+    const noiseTag = lead.is_noise ? `<span class="mini-tag noise">纯水评</span>` : "";
     const profileLink = lead.profile_url ? `<a class="btn ghost xs" href="${esc(lead.profile_url)}" target="_blank" rel="noopener noreferrer">${icon("external")}抖音主页</a>` : "";
     const latestVideo = (lead.evidences || []).find((item) => item.video_url);
     const videoBtn = latestVideo ? `<a class="btn soft xs" href="${esc(latestVideo.video_url)}" target="_blank" rel="noopener noreferrer">${icon("play")}来源视频</a>` : "";
@@ -402,7 +554,7 @@
     const profileTagsHtml = (lead.tags || []).length
       ? lead.tags.map((tag) => `<span class="profile-tag ${tagClass(tag)}">${esc(tag)}</span>`).join("")
       : `<span class="empty-note">暂无详细标签</span>`;
-    const classifyCard = `<div class="drawer-card"><h3>详细分类画像</h3>
+    const classifyCard = `<div class="drawer-section"><h3>详细分类画像</h3>
       <div class="profile-grid">
         <div class="profile-item"><div class="k">人群身份</div><div class="v">${esc(persona)}</div></div>
         <div class="profile-item"><div class="k">核心需求</div><div class="v">${esc(need)}</div></div>
@@ -411,37 +563,133 @@
       <div class="advice-box"><b>跟进建议：</b>${esc(lead.advice || "先人工查看评论原文与主页，判断是否为目标考生。")}</div>
       <div class="profile-tags">${profileTagsHtml}</div>
     </div>`;
-    $("#drawerContent").innerHTML = `<div class="drawer-head">${avatarHtml(lead.nickname)}<div class="who"><h2>${esc(lead.nickname)}</h2><div class="sub">${modeTag}${creatorTag}<span>${esc(lead.region || "地域未知")}</span><span>·</span><span>${esc(lead.platform_user_id ? `ID ${lead.platform_user_id}` : "由昵称与属地识别")}</span></div></div><button class="icon-btn" type="button" id="btnCloseDrawer" aria-label="关闭">${icon("x")}</button></div>
+
+    const idx = currentLeadIndex(), pageLen = state.leads.items.length;
+    const navHtml = idx >= 0
+      ? `<div class="drawer-nav">
+          <button class="icon-btn" type="button" id="btnPrevLead" aria-label="上一条" title="上一条 (快捷键 K)" ${idx <= 0 ? "disabled" : ""}>${icon("chevron-left")}</button>
+          <span class="drawer-pos">${idx + 1}/${pageLen}</span>
+          <button class="icon-btn" type="button" id="btnNextLead" aria-label="下一条" title="下一条 (快捷键 J)" ${idx >= pageLen - 1 ? "disabled" : ""}>${icon("chevron-right")}</button>
+        </div>`
+      : "";
+
+    const creatorStatusText = lead.manual_creator === true ? "已人工标为机构号"
+      : (lead.manual_creator === false ? "已人工排除机构号" : (lead.is_creator ? "自动识别为机构/创作者" : "自动识别为普通用户"));
+    const creatorOverrideHtml = `<div class="creator-override-row">
+      <span>${icon("shield")} ${esc(creatorStatusText)}</span>
+      <div class="creator-override-actions">
+        ${lead.is_creator
+          ? `<button class="btn soft xs" type="button" data-creator-override="false">取消机构号</button>`
+          : `<button class="btn ghost xs" type="button" data-creator-override="true">标为机构号</button>`}
+        ${lead.manual_creator !== null ? `<button class="btn text xs" type="button" data-creator-override="auto">恢复自动</button>` : ""}
+      </div>
+    </div>`;
+
+    $("#drawerContent").innerHTML = `<div class="drawer-head">${avatarHtml(lead.nickname)}<div class="who"><h2>${esc(lead.nickname)}</h2><div class="sub">${modeTag}${creatorTag}${noiseTag}<span>${esc(lead.region || "地域未知")}</span><span>·</span><span class="mono" title="${esc(lead.platform_user_id || "")}">${esc(lead.platform_user_id ? `ID ${lead.platform_user_id.slice(0, 18)}${lead.platform_user_id.length > 18 ? "…" : ""}` : "由昵称与属地识别")}</span></div></div>${navHtml}<button class="icon-btn" type="button" id="btnCloseDrawer" aria-label="关闭">${icon("x")}</button></div>
       <div class="drawer-body">
-        <div class="drawer-card"><div class="lead-summary"><div class="score-ring" style="--pct:${Math.max(0, Math.min(100, lead.score))}%"><div class="inner"><b>${lead.score}</b><small>意向分</small></div></div><div class="summary-main"><div class="line"><span class="grade-pill grade-${lead.grade}">${lead.grade} · ${GRADE[lead.grade]?.label || ""}</span><span class="soft-pill" style="background:#f1f4f0;color:#667871">${lead.evidences?.length || 0} 条评论证据</span></div><div class="meta-text">${esc(summaryText)}</div></div></div><div class="signal-list">${signalsHtml}</div></div>
+        <div class="drawer-section"><div class="score-summary-row"><div class="score-stat"><b>${lead.score}</b><small>意向分</small></div><div class="summary-main"><div class="line"><span class="grade-pill grade-${lead.grade}">${lead.grade} · ${GRADE[lead.grade]?.label || ""}</span><span class="soft-pill" style="background:var(--neutral-soft);color:var(--muted)">${lead.evidences?.length || 0} 条评论证据</span></div><div class="meta-text">${esc(summaryText)}</div></div></div><div class="signal-list">${signalsHtml}</div>${creatorOverrideHtml}</div>
         ${classifyCard}
-        <div class="drawer-card"><h3>公开联系方式</h3>${contactsHtml}</div>
-        <div class="drawer-card"><h3>跟进管理</h3><div class="follow-grid"><div class="field"><label for="drawerStatus">跟进状态</label><select id="drawerStatus">${statusOptions(lead.status)}</select></div><div class="field"><label for="drawerNote">跟进备注</label><textarea id="drawerNote" maxlength="1000" placeholder="例如：已私信，等待回复；或记录沟通结果…">${esc(lead.note || "")}</textarea></div></div><div class="follow-actions"><button class="btn primary sm" type="button" id="btnSaveFollow">${icon("check")}保存跟进</button><span class="muted" style="font-size:11px">首次发现 ${esc(fmtDateTime(lead.first_seen))}</span></div></div>
-        <div class="drawer-card"><h3>公开评论证据 · ${lead.evidences?.length || 0} 条</h3><div class="timeline">${evidenceHtml}</div></div>
+        <div class="drawer-section"><div class="card-head-row"><h3>跟进话术</h3><span class="muted" style="font-size:11.5px">结合考生画像自动生成</span></div><div class="script-list">${scriptsHtml}</div></div>
+        <div class="drawer-section"><div class="card-head-row"><h3>联系方式</h3><button class="btn soft xs" type="button" id="btnToggleManualContact">${icon("plus")}补录联系</button></div>${contactsHtml}${manualFormHtml}</div>
+        <div class="drawer-section"><h3>跟进记录与回访</h3>
+          <div class="follow-grid">
+            <div class="field"><label for="drawerStatus">跟进状态</label><select id="drawerStatus">${statusOptions(lead.status)}</select></div>
+            <div class="field"><label for="drawerNextFollow">下次回访日期</label><input id="drawerNextFollow" type="date" value="${esc((lead.next_follow_at || "").slice(0, 10))}">
+              <div class="quick-date-row">
+                <button class="quick-date-btn" type="button" data-quick-days="1">明天</button>
+                <button class="quick-date-btn" type="button" data-quick-days="3">3天后</button>
+                <button class="quick-date-btn" type="button" data-quick-days="7">7天后</button>
+                <button class="quick-date-btn" type="button" data-quick-days="clear">清除</button>
+              </div>
+            </div>
+          </div>
+          <div class="field" style="margin-top:10px"><label for="drawerNote">跟进备注</label><textarea id="drawerNote" maxlength="1000" placeholder="例如：已私信发送公办院校对比表，约明天回访…">${esc(lead.note || "")}</textarea></div>
+          <div class="follow-actions"><button class="btn primary sm" type="button" id="btnSaveFollow">${icon("check")}保存跟进</button><span class="muted" style="font-size:11.5px">首次发现 ${esc(fmtDateTime(lead.first_seen))} · 快捷键 J / K</span></div>
+          ${followLogsHtml}
+        </div>
+        <div class="drawer-section"><h3>公开评论证据 · ${lead.evidences?.length || 0} 条</h3><div class="timeline">${evidenceHtml}</div></div>
       </div>
       <div class="drawer-foot"><div class="left">${profileLink}${videoBtn}</div><button class="btn danger sm" type="button" id="btnDeleteLead">${icon("trash")}删除线索</button></div>`;
+
     $("#btnCloseDrawer").addEventListener("click", closeDrawer);
+    if ($("#btnPrevLead")) $("#btnPrevLead").addEventListener("click", () => navigateDrawer(-1));
+    if ($("#btnNextLead")) $("#btnNextLead").addEventListener("click", () => navigateDrawer(1));
     $("#btnSaveFollow").addEventListener("click", saveFollow);
     $("#btnDeleteLead").addEventListener("click", deleteCurrentLead);
+    $("#btnToggleManualContact").addEventListener("click", () => {
+      state.manualContactOpen = !state.manualContactOpen;
+      $("#manualContactForm").classList.toggle("hidden", !state.manualContactOpen);
+    });
+    $("#btnCancelManualContact").addEventListener("click", () => {
+      state.manualContactOpen = false;
+      $("#manualContactForm").classList.add("hidden");
+    });
+    $("#btnSaveManualContact").addEventListener("click", saveManualContact);
+    $$("[data-quick-days]", $("#drawerContent")).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = btn.dataset.quickDays;
+        $("#drawerNextFollow").value = val === "clear" ? "" : addDaysStr(Number(val));
+      });
+    });
+    $$("[data-creator-override]", $("#drawerContent")).forEach((btn) => {
+      btn.addEventListener("click", () => applyCreatorOverride(btn.dataset.creatorOverride));
+    });
   }
   async function openLead(leadId) {
-    try { const data = await api(`/api/leads/${leadId}`); state.currentLead = data.lead; renderLeadDrawer(data.lead); openDrawer(); }
-    catch (error) { showError(error); }
+    try {
+      state.manualContactOpen = false;
+      const data = await api(`/api/leads/${leadId}`);
+      state.currentLead = data.lead;
+      renderLeadDrawer(data.lead);
+      openDrawer();
+    } catch (error) { showError(error); }
   }
   async function saveFollow() {
     if (!state.currentLead) return;
-    const button = $("#btnSaveFollow"), status = $("#drawerStatus").value, note = $("#drawerNote").value;
+    const button = $("#btnSaveFollow");
+    const status = $("#drawerStatus").value;
+    const note = $("#drawerNote").value;
+    const next_follow_at = $("#drawerNextFollow").value;
     button.disabled = true;
     try {
-      const data = await api(`/api/leads/${state.currentLead.id}`, { method: "PATCH", body: { status, note } });
+      const data = await api(`/api/leads/${state.currentLead.id}`, { method: "PATCH", body: { status, note, next_follow_at } });
       state.currentLead = data.lead;
       const item = state.leads.items.find((lead) => lead.id === data.lead.id);
-      if (item) { item.status = status; item.note = note; }
+      if (item) { item.status = status; item.note = note; item.next_follow_at = data.lead.next_follow_at; }
       renderLeadDrawer(data.lead);
       if (state.leads.items.length) renderLeads();
       await loadOverview();
-      toast("跟进信息已保存");
+      toast("跟进信息与记录已保存");
     } catch (error) { showError(error); } finally { button.disabled = false; }
+  }
+  async function saveManualContact() {
+    if (!state.currentLead) return;
+    const button = $("#btnSaveManualContact");
+    const manual_contact = {
+      phones: $("#mcPhone").value.trim(),
+      wechat: $("#mcWechat").value.trim(),
+      qq: $("#mcQQ").value.trim(),
+    };
+    button.disabled = true;
+    try {
+      const data = await api(`/api/leads/${state.currentLead.id}`, { method: "PATCH", body: { manual_contact } });
+      state.currentLead = data.lead;
+      state.manualContactOpen = false;
+      renderLeadDrawer(data.lead);
+      await Promise.all([loadLeads(state.leads.page), loadOverview()]);
+      toast("补录联系方式已保存（重算评分时永久保留）");
+    } catch (error) { showError(error); } finally { button.disabled = false; }
+  }
+  async function applyCreatorOverride(mode) {
+    if (!state.currentLead) return;
+    const manual_creator = mode === "auto" ? null : (mode === "true");
+    try {
+      const data = await api(`/api/leads/${state.currentLead.id}`, { method: "PATCH", body: { manual_creator } });
+      state.currentLead = data.lead;
+      renderLeadDrawer(data.lead);
+      await Promise.all([loadLeads(state.leads.page), loadOverview()]);
+      toast(mode === "true" ? "已标为机构号并重算评分" : (mode === "false" ? "已取消机构号标记并重算评分" : "已恢复自动判定"));
+    } catch (error) { showError(error); }
   }
   function deleteCurrentLead() {
     if (!state.currentLead) return;
@@ -471,7 +719,7 @@
     await Promise.all([loadKeywords(), loadOverview()]);
   }
 
-  // ---------- 任务 ----------
+  // ---------- 任务与全局轮询 ----------
   function ensureTaskSelection() {
     const enabled = state.keywords.filter((item) => item.enabled).map((item) => item.keyword);
     const valid = new Set([...enabled, ...state.extraTaskKeywords]);
@@ -499,7 +747,7 @@
       $("#btnCreateTask").innerHTML = `${icon("play")}开始演示采集`;
     } else {
       const missing = state.system && state.system.playwright_installed === false;
-      hint.textContent = missing ? "真实采集依赖尚未安装。请先在终端运行 ./start.sh install-collector，安装完成后再发起。" : "真实模式会打开 Chrome 搜索抖音公开内容。首次使用请先运行 ./start.sh login 扫码登录；遇到验证码需在浏览器中手动完成。";
+      hint.textContent = missing ? "真实采集依赖尚未安装。请先在终端运行 ./start.sh install-collector，安装完成后再发起。" : "真实模式会自动跳过外省视频与冷却期内重复视频；首次使用请在“系统设置”打开 Chrome 扫码登录。";
       $("#btnCreateTask").innerHTML = `${icon("radar")}开始真实采集`;
     }
   }
@@ -523,21 +771,41 @@
       const keywordChips = (task.keywords || []).slice(0, 8).map((keyword) => `<span class="kw-chip">${esc(keyword)}</span>`).join("") + ((task.keywords || []).length > 8 ? `<span class="reason">+${task.keywords.length - 8}</span>` : "");
       const message = stats.message || (task.status === "queued" ? "等待启动采集进程…" : "");
       const current = stats.current_keyword && active ? ` · 当前词：${esc(stats.current_keyword)}` : "";
+      const extraStats = [
+        Number(stats.skipped_videos_region || 0) > 0 ? `<span class="stat-chip">跳过外省视频 <b>${stats.skipped_videos_region}</b></span>` : "",
+        Number(stats.skipped_videos_dup || 0) > 0 ? `<span class="stat-chip">跳过重复视频 <b>${stats.skipped_videos_dup}</b></span>` : "",
+        Number(stats.replies_expanded || 0) > 0 ? `<span class="stat-chip">展开回复 <b>${stats.replies_expanded}</b></span>` : "",
+      ].join("");
       return `<div class="card task-item ${task.status}"><div class="task-head"><div style="min-width:0"><div class="task-title"><strong>${esc(task.name)}</strong><span class="status-badge ts-${task.status}">${TASK_STATUS[task.status] || task.status}</span><span class="mode-badge ${task.mode}">${task.mode === "demo" ? "演示采集" : "真实采集"}</span></div><div class="task-meta"><span>#${task.id}</span><span class="sep">·</span><span>${esc(fmtDateTime(task.created_at))}</span><span class="sep">·</span><span>${(task.keywords || []).length} 个关键词</span>${duration ? `<span class="sep">·</span><span>耗时 ${esc(duration)}</span>` : ""}</div></div></div>
-        <div class="task-body"><div class="progress-line"><div class="progress-track"><span class="progress-fill" style="width:${progress}%"></span></div><span class="progress-pct">${progress}%</span></div><div class="task-message">${esc(message)}${current}</div><div class="task-stats"><span class="stat-chip">视频 <b>${stats.scanned_videos || 0}</b></span><span class="stat-chip">评论 <b>${stats.comments_seen || 0}</b></span><span class="stat-chip">新线索 <b>${stats.new_leads || 0}</b></span><span class="stat-chip">更新线索 <b>${stats.updated_leads || 0}</b></span><span class="stat-chip">新证据 <b>${stats.new_evidence || 0}</b></span><span class="stat-chip">跳过重复 <b>${stats.skipped || 0}</b></span>${Number(stats.errors || 0) > 0 ? `<span class="stat-chip" style="background:#fff1ee;color:#a8524a">异常 <b>${stats.errors}</b></span>` : ""}</div>${Number(stats.filtered_region || 0) > 0 ? `<div class="task-message" style="color:#98620d">IP 属地筛选：已跳过 <b>${stats.filtered_region}</b> 条外省或无属地的评论</div>` : ""}${task.error ? `<div class="task-error">${esc(task.error)}</div>` : ""}<div class="task-keywords">${keywordChips}</div></div>
+        <div class="task-body"><div class="progress-line"><div class="progress-track"><span class="progress-fill" style="width:${progress}%"></span></div><span class="progress-pct">${progress}%</span></div><div class="task-message">${esc(message)}${current}</div><div class="task-stats"><span class="stat-chip">视频 <b>${stats.scanned_videos || 0}</b></span><span class="stat-chip">评论 <b>${stats.comments_seen || 0}</b></span><span class="stat-chip">新线索 <b>${stats.new_leads || 0}</b></span><span class="stat-chip">更新线索 <b>${stats.updated_leads || 0}</b></span><span class="stat-chip">新证据 <b>${stats.new_evidence || 0}</b></span><span class="stat-chip">跳过重复 <b>${stats.skipped || 0}</b></span>${extraStats}${Number(stats.errors || 0) > 0 ? `<span class="stat-chip" style="background:#fff1ee;color:#a8524a">异常 <b>${stats.errors}</b></span>` : ""}</div>${Number(stats.filtered_region || 0) > 0 ? `<div class="task-message" style="color:#98620d">IP 属地筛选：已跳过 <b>${stats.filtered_region}</b> 条外省或无属地的评论</div>` : ""}${task.error ? `<div class="task-error">${esc(task.error)}</div>` : ""}<div class="task-keywords">${keywordChips}</div></div>
         <div class="task-actions"><button class="btn soft xs" type="button" data-task-log="${task.id}">${icon("terminal")}运行日志</button>${active ? `<button class="btn danger xs" type="button" data-task-stop="${task.id}">${icon("stop")}停止任务</button>` : ""}${!active ? `<button class="btn ghost xs" type="button" data-task-restart="${task.id}">${icon("refresh")}重新运行</button>` : ""}<span class="spacer"></span>${!active ? `<button class="btn text xs" type="button" data-task-delete="${task.id}" style="color:var(--muted)">${icon("trash")}删除记录</button>` : ""}</div></div>`;
     }).join("");
   }
   function scheduleTaskPoll() {
     if (state.taskPollTimer) window.clearTimeout(state.taskPollTimer);
     state.taskPollTimer = null;
-    if (state.view !== "tasks" || !state.tasks.some((task) => TASK_ACTIVE.has(task.status))) return;
+    if (!hasActiveTasks()) return;
+    const interval = state.view === "tasks" ? 1800 : 5000;
     state.taskPollTimer = window.setTimeout(async () => {
       state.taskPollTimer = null;
-      if (state.view !== "tasks") return;
-      try { await Promise.all([loadTasks(), loadOverview()]); } catch (error) { /* 轮询失败不打断用户 */ }
-      scheduleTaskPoll();
-    }, 1800);
+      try {
+        const data = await api("/api/tasks");
+        state.tasks = data.items || [];
+        if (state.view === "tasks") renderTasks();
+        await loadOverview();
+        const stillActive = state.tasks.some((task) => TASK_ACTIVE.has(task.status));
+        $("#navLiveDot").classList.toggle("hidden", !stillActive);
+        if (!stillActive && state.hadActiveTask) {
+          state.hadActiveTask = false;
+          toast("采集任务已结束，最新线索已刷新！");
+          if (state.view === "leads") await loadLeads(state.leads.page || 1);
+          return;
+        }
+        if (stillActive) scheduleTaskPoll();
+      } catch (error) {
+        scheduleTaskPoll();
+      }
+    }, interval);
   }
   async function openTaskLog(taskId) {
     openModal({ title: `运行日志 · 任务 #${taskId}`, wide: true, body: `<pre class="log-pre" id="logPre">正在读取日志…</pre>`, footer: `<button class="btn soft sm" type="button" id="btnRefreshLog">${icon("refresh")}刷新日志</button><button class="btn ghost sm" type="button" data-close-modal>关闭</button>` });
@@ -566,8 +834,19 @@
           if (state.overview) state.overview.settings = savedSettings.settings;
         }
       }
-      const data = await api("/api/tasks", { method: "POST", body: { name: $("#taskName").value.trim(), mode, keywords, config: { max_videos: Math.max(1, Math.min(200, Number($("#taskMaxVideos").value) || 12)), max_comments: Math.max(1, Math.min(500, Number($("#taskMaxComments").value) || 80)), include_replies: true, wait_captcha: true } } });
+      const config = {
+        max_videos: Math.max(1, Math.min(200, Number($("#taskMaxVideos").value) || 12)),
+        max_comments: Math.max(1, Math.min(500, Number($("#taskMaxComments").value) || 80)),
+        include_replies: $("#taskIncludeReplies") ? $("#taskIncludeReplies").checked : true,
+        max_reply_expands: 5,
+        publish_time: $("#taskPublishTime") ? $("#taskPublishTime").value : "0",
+        sort_type: $("#taskSortType") ? $("#taskSortType").value : "0",
+        skip_recent_hours: Math.max(0, Math.min(720, Number($("#taskSkipHours")?.value ?? 24))),
+        wait_captcha: true,
+      };
+      const data = await api("/api/tasks", { method: "POST", body: { name: $("#taskName").value.trim(), mode, keywords, config } });
       $("#taskName").value = ""; state.extraTaskKeywords = []; renderTaskKeywordPicker();
+      state.hadActiveTask = true;
       toast(data.task.mode === "demo" ? "演示采集已启动" : "真实采集已启动，Chrome 窗口即将打开");
       await Promise.all([loadTasks(), loadOverview()]); scheduleTaskPoll();
     } catch (error) { showError(error); } finally { button.disabled = false; button.innerHTML = original; renderTaskModeHint(); }
@@ -576,10 +855,10 @@
   // ---------- 数据导入 ----------
   const IMPORT_EXAMPLE = [
     { text: "我中专明年毕业，想走明年的单招，湖南有哪些学校推荐？", nickname: "示例用户A", author_id: "example_001", author_region: "湖南·长沙", keyword: "湖南单招", video_title: "湖南单招院校推荐", is_creator: false },
-    { text: "求推荐靠谱的单招培训机构，想报班，长沙的", nickname: "示例用户B", author_id: "example_002", author_region: "湖南·株洲", keyword: "单招备考", wechat: "demo_only_002", is_creator: false },
+    { text: "A类，湖南石油化工职业技术学院，学考253，机会大吗？", nickname: "示例用户B", author_id: "example_002", author_region: "湖南·株洲", keyword: "湖南单招学校", video_title: "2027湖南单招公办院校解析", is_creator: false },
   ];
   const CSV_ALIASES = {
-    text: ["text", "content", "comment", "评论", "评论内容", "内容", "最新评论"],
+    text: ["text", "content", "comment", "评论", "评论内容", "内容", "最新评论", "代表评论"],
     nickname: ["nickname", "author_name", "author", "昵称", "用户名", "用户昵称"],
     author_id: ["author_id", "sec_uid", "uid", "用户id", "抖音用户id", "平台用户id"],
     author_region: ["author_region", "region", "ip_label", "属地", "地域", "ip属地"],
@@ -697,7 +976,57 @@
     const info = state.system;
     if (!info) { holder.innerHTML = `<div class="empty-compact">正在检查运行环境…</div>`; return; }
     const missing = !info.playwright_installed;
-    holder.innerHTML = `<div class="sys-row"><span class="k">运行环境</span><span class="v">Python ${esc(info.python)} · ${esc(info.platform)}</span></div><div class="sys-row"><span class="k">本地数据库</span><span class="v sys-ok">已就绪</span></div><div class="sys-row"><span class="k">Playwright 采集依赖</span><span class="v ${missing ? "sys-bad" : "sys-ok"}">${missing ? "未安装" : "已安装"}</span></div><div class="sys-row"><span class="k">浏览器配置</span><span class="v ${info.chrome_profile_exists ? "sys-ok" : ""}">${info.chrome_profile_exists ? "本地配置已创建" : "尚未登录"}</span></div><div class="sys-row"><span class="k">控制台版本</span><span class="v">v${esc(info.version)}</span></div>${missing ? `<div class="code-line" style="margin-top:10px"><span>./start.sh install-collector</span><button type="button" class="copy-cmd" data-copy="./start.sh install-collector">复制</button></div>` : ""}`;
+    let loginText = "尚未登录";
+    let loginClass = "";
+    if (info.chrome_cookies_exists) {
+      loginText = info.chrome_profile_updated_at ? `已登录（${fmtDate(info.chrome_profile_updated_at)}）` : "已保存登录态";
+      loginClass = "sys-ok";
+    } else if (info.chrome_profile_exists) {
+      loginText = "目录已建，待扫码登录";
+    }
+    holder.innerHTML = `<div class="sys-row"><span class="k">运行环境</span><span class="v">Python ${esc(info.python)} · ${esc(info.platform)}</span></div><div class="sys-row"><span class="k">本地数据库</span><span class="v sys-ok">已就绪</span></div><div class="sys-row"><span class="k">Playwright 采集依赖</span><span class="v ${missing ? "sys-bad" : "sys-ok"}">${missing ? "未安装" : "已安装"}</span></div><div class="sys-row"><span class="k">抖音登录态</span><span class="v ${loginClass}">${esc(loginText)}</span></div><div class="sys-row"><span class="k">控制台版本</span><span class="v">v${esc(info.version)}</span></div>${missing ? `<div class="code-line" style="margin-top:10px"><span>./start.sh install-collector</span><button type="button" class="copy-cmd" data-copy="./start.sh install-collector">复制</button></div>` : ""}`;
+    const openBtn = $("#btnOpenLogin");
+    if (openBtn) openBtn.disabled = missing;
+  }
+  async function rescoreAllFromUi() {
+    const button = $("#btnRescoreAll");
+    button.disabled = true;
+    try {
+      const data = await api("/api/leads/rescore", { method: "POST", body: {} });
+      await Promise.all([loadOverview(), loadKeywords()]);
+      fillSettingsForm();
+      toast(`已重新计算 ${data.rescored} 条线索的评分与分类`);
+    } catch (error) { showError(error); } finally { button.disabled = false; }
+  }
+  async function cleanupExpiredFromUi() {
+    try {
+      const preview = await api("/api/leads/cleanup-preview", { method: "POST", body: {} });
+      if (!preview.count) {
+        toast(`当前没有超过 ${preview.keep_days} 天且符合清理条件的 C 类未跟进线索`, "warn");
+        return;
+      }
+      confirmDialog({
+        title: `清理 ${preview.count} 条过期低意向线索？`,
+        message: `将清理超过 ${preview.keep_days} 天未活跃、等级为 C、状态为待跟进/无效、且无备注与联系方式的真实线索（共 ${preview.count} 条）。高意向或已备注线索不会被删除。`,
+        confirmText: "确认清理",
+        danger: true,
+        onConfirm: async () => {
+          const result = await api("/api/leads/cleanup", { method: "POST", body: {} });
+          toast(`已清理 ${result.deleted} 条过期低意向线索`);
+          await Promise.all([loadOverview(), loadKeywords()]);
+          fillSettingsForm();
+        },
+      });
+    } catch (error) { showError(error); }
+  }
+  async function openLoginFromUi() {
+    const button = $("#btnOpenLogin");
+    button.disabled = true;
+    try {
+      const data = await api("/api/system/login", { method: "POST", body: {} });
+      toast(data.message || "已打开 Chrome 登录窗口", "success", 4500);
+      window.setTimeout(() => loadSystem().catch(() => {}), 3000);
+    } catch (error) { showError(error); } finally { button.disabled = false; }
   }
   async function doSeedDemo() {
     const data = await api("/api/demo/seed", { method: "POST", body: {} });
@@ -719,12 +1048,78 @@
   }
 
   // ---------- 事件绑定 ----------
+  function handleDistributionFilterClick(event) {
+    const row = event.target.closest("[data-filter-key]");
+    if (!row) return;
+    const key = row.dataset.filterKey, value = row.dataset.filterValue;
+    const nextValue = state.filters[key] === value ? "" : value;
+    state.filters[key] = nextValue;
+    state.quickView = "custom";
+    syncFilterControls();
+    loadLeads(1).then(() => { if (state.overview) renderOverview(); }).catch(showError);
+  }
+
   function bindEvents() {
     $$(".nav-item").forEach((button) => button.addEventListener("click", () => switchView(button.dataset.view)));
     $("#btnImport").addEventListener("click", () => switchView("import"));
     $("#btnNewTask").addEventListener("click", async () => { await switchView("tasks"); const nameInput = $("#taskName"); if (nameInput) nameInput.focus(); });
     $("#btnBannerTasks").addEventListener("click", () => switchView("tasks"));
     $("#btnBannerClear").addEventListener("click", clearDemoFromUi);
+
+    // KPI 卡片点击筛选
+    $("#kpiGrid").addEventListener("click", (event) => {
+      const card = event.target.closest("[data-kpi-action]");
+      if (!card) return;
+      const action = card.dataset.kpiAction;
+      if (action === "all") {
+        resetLeadFilters();
+      } else if (action === "grade_a") {
+        state.filters.grade = state.filters.grade === "A" ? "" : "A";
+        state.quickView = state.filters.grade ? "custom" : "all";
+        syncFilterControls();
+        loadLeads(1).then(() => { if (state.overview) renderOverview(); }).catch(showError);
+      } else if (action === "contact") {
+        state.filters.has_contact = state.filters.has_contact === "1" ? "" : "1";
+        state.quickView = state.filters.has_contact === "1" ? "contact" : "all";
+        syncFilterControls();
+        loadLeads(1).then(() => { if (state.overview) renderOverview(); }).catch(showError);
+      } else if (action === "today") {
+        state.leads.sort = state.leads.sort === "created_at" ? "score" : "created_at";
+        syncFilterControls();
+        loadLeads(1).catch(showError);
+        toast(state.leads.sort === "created_at" ? "已按首次发现时间排序" : "已恢复按意向分排序");
+      }
+    });
+
+    // 快捷视角 + 隐藏水评机构 + 排序 + 分页大小
+    $("#quickTabs").addEventListener("click", (event) => {
+      const tab = event.target.closest("[data-quick]");
+      if (tab) applyQuickView(tab.dataset.quick);
+    });
+    $("#toggleCleanMode").addEventListener("change", (event) => {
+      const checked = event.target.checked;
+      state.filters.hide_noise = checked ? "1" : "";
+      state.filters.hide_creator = checked ? "1" : (state.quickView === "priority" ? "1" : "");
+      syncFilterControls();
+      loadLeads(1).catch(showError);
+    });
+    $("#filterSort").addEventListener("change", (event) => {
+      state.leads.sort = event.target.value;
+      syncKpiActiveState();
+      loadLeads(1).catch(showError);
+    });
+    $("#filterPageSize").addEventListener("change", (event) => {
+      state.leads.page_size = Number(event.target.value) || 20;
+      loadLeads(1).catch(showError);
+    });
+    $("#activeFilterChips").addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-clear-chip]");
+      if (!btn) return;
+      state.filters[btn.dataset.clearChip] = "";
+      if (btn.dataset.clearChip === "due_follow" && state.quickView === "due_follow") state.quickView = "all";
+      syncFilterControls();
+      loadLeads(1).then(() => { if (state.overview) renderOverview(); }).catch(showError);
+    });
 
     $("#filterQuery").addEventListener("input", () => {
       if (state.filterDebounce) window.clearTimeout(state.filterDebounce);
@@ -733,20 +1128,38 @@
     [["filterGrade", "grade"], ["filterPersona", "persona"], ["filterNeed", "need_type"], ["filterYear", "year_tag"], ["filterStatus", "status"], ["filterMode", "data_mode"], ["filterContact", "has_contact"]].forEach(([id, key]) => {
       $(`#${id}`).addEventListener("change", (event) => {
         state.filters[key] = event.target.value;
+        state.quickView = "custom";
+        syncFilterControls();
         loadLeads(1).then(() => { if (state.overview) renderOverview(); }).catch(showError);
       });
     });
-    $(".classify-card").addEventListener("click", (event) => {
-      const row = event.target.closest("[data-filter-key]");
-      if (!row) return;
-      const key = row.dataset.filterKey, value = row.dataset.filterValue;
-      const selectId = { persona: "filterPersona", need_type: "filterNeed", year_tag: "filterYear" }[key];
-      if (!selectId) return;
-      const nextValue = state.filters[key] === value ? "" : value;
-      state.filters[key] = nextValue;
-      $(`#${selectId}`).value = nextValue;
-      loadLeads(1).then(() => { if (state.overview) renderOverview(); }).catch(showError);
+    // 分布分析面板 Tab 切换与收起/展开
+    $$("[data-analytics-tab]").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        const target = tab.dataset.analyticsTab;
+        $$("[data-analytics-tab]").forEach((btn) => {
+          const isActive = btn.dataset.analyticsTab === target;
+          btn.classList.toggle("active", isActive);
+          btn.setAttribute("aria-selected", isActive ? "true" : "false");
+        });
+        $("#analyticsTabProfile").classList.toggle("hidden", target !== "profile");
+        $("#analyticsTabSource").classList.toggle("hidden", target !== "source");
+        if ($("#analyticsPanel").classList.contains("collapsed")) {
+          $("#analyticsPanel").classList.remove("collapsed");
+          $("#analyticsBody").classList.remove("hidden");
+          $("#btnToggleAnalytics").textContent = "收起分布";
+          $("#btnToggleAnalytics").setAttribute("aria-expanded", "true");
+        }
+      });
     });
+    $("#btnToggleAnalytics").addEventListener("click", () => {
+      const panel = $("#analyticsPanel");
+      const collapsed = panel.classList.toggle("collapsed");
+      $("#analyticsBody").classList.toggle("hidden", collapsed);
+      $("#btnToggleAnalytics").textContent = collapsed ? "展开分布" : "收起分布";
+      $("#btnToggleAnalytics").setAttribute("aria-expanded", collapsed ? "false" : "true");
+    });
+    $("#analyticsBody").addEventListener("click", handleDistributionFilterClick);
     $("#filterReset").addEventListener("click", resetLeadFilters);
     $("#btnExportFiltered").addEventListener("click", exportFiltered);
     $("#btnExportExcel").addEventListener("click", exportExcelFiltered);
@@ -813,7 +1226,8 @@
     $$('input[name="taskMode"]').forEach((radio) => radio.addEventListener("change", renderTaskModeHint));
     $("#taskKeywordPicker").addEventListener("change", (event) => {
       const box = event.target.closest("[data-task-kw]"); if (!box) return;
-      if (box.checked) state.selectedTaskKeywords.add(box.dataset.taskKw); else state.selectedTaskKeywords.delete(box.dataset.taskKw);
+      const kw = box.value || box.dataset.taskKw;
+      if (box.checked) state.selectedTaskKeywords.add(kw); else state.selectedTaskKeywords.delete(kw);
       $("#selectedKwCount").textContent = `已选 ${state.selectedTaskKeywords.size} 个`;
     });
     $("#btnAddExtraKeyword").addEventListener("click", () => {
@@ -832,7 +1246,7 @@
       const stopBtn = event.target.closest("[data-task-stop]");
       if (stopBtn) { const id = Number(stopBtn.dataset.taskStop); stopBtn.disabled = true; try { await api(`/api/tasks/${id}/stop`, { method: "POST", body: {} }); toast("任务已停止"); await Promise.all([loadTasks(), loadOverview()]); } catch (error) { showError(error); } scheduleTaskPoll(); return; }
       const restartBtn = event.target.closest("[data-task-restart]");
-      if (restartBtn) { const id = Number(restartBtn.dataset.taskRestart); try { await api(`/api/tasks/${id}/restart`, { method: "POST", body: {} }); toast("任务已重新进入队列"); await Promise.all([loadTasks(), loadOverview()]); } catch (error) { showError(error); } scheduleTaskPoll(); return; }
+      if (restartBtn) { const id = Number(restartBtn.dataset.taskRestart); try { await api(`/api/tasks/${id}/restart`, { method: "POST", body: {} }); state.hadActiveTask = true; toast("任务已重新进入队列"); await Promise.all([loadTasks(), loadOverview()]); } catch (error) { showError(error); } scheduleTaskPoll(); return; }
       const deleteBtn = event.target.closest("[data-task-delete]");
       if (deleteBtn) { const id = Number(deleteBtn.dataset.taskDelete); confirmDialog({ title: `删除任务记录 #${id}？`, message: "仅删除任务记录和日志文件，不会删除已入库的线索与证据。", confirmText: "删除记录", danger: true, onConfirm: async () => { await api(`/api/tasks/${id}`, { method: "DELETE" }); await loadTasks(); toast("任务记录已删除"); } }); }
     });
@@ -846,6 +1260,9 @@
     $("#settingsForm").addEventListener("submit", saveSettings);
     $("#btnExportAll").addEventListener("click", () => { window.location.href = "/api/leads/export"; toast("正在导出全部线索"); });
     $("#btnExportAllExcel").addEventListener("click", () => { window.location.href = "/api/leads/export.xlsx"; toast("正在生成全部线索 Excel"); });
+    $("#btnRescoreAll").addEventListener("click", rescoreAllFromUi);
+    $("#btnCleanupExpired").addEventListener("click", cleanupExpiredFromUi);
+    $("#btnOpenLogin").addEventListener("click", openLoginFromUi);
     $("#btnSeedDemo").addEventListener("click", () => seedDemoFromUi(true));
     $("#btnClearDemo").addEventListener("click", clearDemoFromUi);
 
@@ -861,15 +1278,22 @@
       }
     });
     document.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape") return;
-      if ($("#modalRoot").innerHTML) { closeModal(); return; }
-      if ($("#leadDrawer").classList.contains("open")) closeDrawer();
+      if (event.key === "Escape") {
+        if ($("#modalRoot").innerHTML) { closeModal(); return; }
+        if ($("#leadDrawer").classList.contains("open")) closeDrawer();
+        return;
+      }
+      if ($("#modalRoot").innerHTML || !$("#leadDrawer").classList.contains("open")) return;
+      const tag = (document.activeElement && document.activeElement.tagName) || "";
+      if (["INPUT", "TEXTAREA", "SELECT"].includes(tag) || (document.activeElement && document.activeElement.isContentEditable)) return;
+      if (event.key === "j" || event.key === "J") { event.preventDefault(); navigateDrawer(1); }
+      else if (event.key === "k" || event.key === "K") { event.preventDefault(); navigateDrawer(-1); }
     });
   }
 
   async function init() {
     bindEvents();
-    try { await Promise.all([loadOverview(), loadSystem(), loadKeywords()]); await loadLeads(1); syncTaskIpFilter(); } catch (error) { showError(error); }
+    try { await Promise.all([loadOverview(), loadSystem(), loadKeywords()]); syncFilterControls(); await loadLeads(1); syncTaskIpFilter(); } catch (error) { showError(error); }
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
   else init();

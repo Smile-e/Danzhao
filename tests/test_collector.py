@@ -10,8 +10,8 @@ if "RADAR_DB_PATH" not in os.environ:
     os.environ["RADAR_DATA_DIR"] = _TMP_DIR
     os.environ["RADAR_DB_PATH"] = str(Path(_TMP_DIR) / "radar-collector-test.db")
 
-from app import db  # noqa: E402
-from collector.douyin_collector import DouyinCollector  # noqa: E402
+from app import db, service  # noqa: E402
+from collector.douyin_collector import DouyinCollector, build_search_url  # noqa: E402
 
 
 class CollectorParsingTests(unittest.TestCase):
@@ -143,6 +143,51 @@ class CollectorParsingTests(unittest.TestCase):
                 raise RuntimeError("no top-level selector match")
 
         self.assertTrue(self.collector._is_captcha(FakePage()))
+
+    def test_p2_build_search_url_with_sort_and_publish_time(self) -> None:
+        base = build_search_url("湖南单招")
+        self.assertIn("type=video", base)
+        self.assertNotIn("sort_type=", base)
+        self.assertNotIn("publish_time=", base)
+        filtered = build_search_url("湖南单招", sort_type="2", publish_time="7")
+        self.assertIn("sort_type=2", filtered)
+        self.assertIn("publish_time=7", filtered)
+
+    def test_p2_other_province_video_prefilter(self) -> None:
+        self.assertEqual(self.collector._is_other_province_video("江西单招报名全流程"), "江西")
+        self.assertEqual(self.collector._is_other_province_video("2027年安徽单招高职院校推荐"), "安徽")
+        self.assertIsNone(self.collector._is_other_province_video("2027湖南单招公办院校解析"))
+        self.assertIsNone(self.collector._is_other_province_video("长沙民政单招指南"))
+        self.assertIsNone(self.collector._is_other_province_video("单招怎么报名最稳妥"))
+        # 关闭仅保留目标省份时不过滤外省视频
+        self.collector.only_target_province = False
+        self.assertIsNone(self.collector._is_other_province_video("江西单招报名全流程"))
+
+    def test_p2_filter_candidate_videos_dedup_and_recent_cooldown(self) -> None:
+        with db.session() as conn:
+            conn.executescript("DELETE FROM evidences; DELETE FROM leads;")
+            service.ingest_records(conn, [{
+                "text": "湖南单招怎么报名", "nickname": "历史同学", "author_id": "hist_u1",
+                "author_region": "湖南", "video_id": "v_recent", "keyword": "湖南单招",
+            }])
+        self.collector.video_meta = {
+            "v_jx": {"title": "江西单招志愿填报"},
+            "v_hn1": {"title": "2027湖南单招攻略"},
+            "v_recent": {"title": "湖南单招考什么"},
+            "v_generic": {"title": "单招面试技巧"},
+        }
+        chosen = self.collector.filter_candidate_videos(["v_jx", "v_hn1", "v_hn1", "v_recent", "v_generic"])
+        self.assertEqual(chosen, ["v_hn1", "v_generic"])
+        self.assertEqual(self.collector.total_stats["skipped_videos_region"], 1)
+        self.assertEqual(self.collector.total_stats["skipped_videos_dup"], 2)
+        # 关闭历史冷却（skip_recent_hours=0）后允许重新采集历史视频
+        task_no_cd = {
+            "id": 9, "mode": "real", "keywords": ["湖南单招"],
+            "config": {"max_videos": 8, "max_comments": 50, "skip_recent_hours": 0},
+        }
+        collector2 = DouyinCollector(task_no_cd, db.default_settings())
+        collector2.video_meta = {"v_recent": {"title": "湖南单招考什么"}}
+        self.assertEqual(collector2.filter_candidate_videos(["v_recent"]), ["v_recent"])
 
 
 if __name__ == "__main__":

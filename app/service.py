@@ -6,19 +6,22 @@ import io
 import json
 import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import db
 from .config import APP_NAME
 from .scoring import (
+    CURRENT_SCORING_VERSION,
     NEED_ADVICE,
     NEED_PATTERNS,
     PERSONAS,
     PROVINCES,
     contacts_count,
+    generate_scripts,
     looks_like_creator,
     merge_contacts,
+    pick_best_evidence,
     region_matches_province,
     score_lead,
 )
@@ -29,6 +32,8 @@ VALID_STATUSES = ["new", "contacted", "following", "converted", "invalid"]
 VALID_MODES = ["real", "demo"]
 VALID_TASK_MODES = ["real", "demo"]
 TERMINAL_TASK_STATUSES = ["completed", "failed", "stopped"]
+VALID_SORT_TYPES = ("0", "1", "2")
+VALID_PUBLISH_TIMES = ("0", "1", "7", "180")
 NEED_ORDER = [label for label, _ in NEED_PATTERNS] + ["意向表达", "其他"]
 
 
@@ -60,9 +65,36 @@ def _now() -> str:
     return db.now_iso()
 
 
+def _local_today_str() -> str:
+    return datetime.now().astimezone().strftime("%Y-%m-%d")
+
+
 def _fingerprint(parts: Iterable[Any]) -> str:
     raw = "|".join(str(part or "") for part in parts)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def _clean_manual_contact(raw: Any) -> Dict[str, List[str]]:
+    result: Dict[str, List[str]] = {"phones": [], "wechat": [], "qq": []}
+    if not isinstance(raw, dict):
+        return result
+    for key in ("phones", "wechat", "qq"):
+        value = raw.get(key)
+        if isinstance(value, str):
+            parts = re.split(r"[,，\n;/\s]+", value)
+        elif isinstance(value, list):
+            parts = [str(item) for item in value]
+        else:
+            parts = []
+        cleaned: List[str] = []
+        for part in parts:
+            token = _clean_text(part, 40)
+            if token and token not in cleaned:
+                cleaned.append(token)
+            if len(cleaned) >= 10:
+                break
+        result[key] = cleaned
+    return result
 
 
 def _normalize_record(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -98,7 +130,8 @@ def _normalize_record(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         like_count = max(0, int(record.get("like_count") or 0))
     except (TypeError, ValueError):
         like_count = 0
-    is_creator = bool(record.get("is_creator")) or looks_like_creator(nickname)
+    explicit_creator = bool(record.get("is_creator"))
+    is_creator = explicit_creator or looks_like_creator(nickname)
     raw = {
         key: value
         for key, value in record.items()
@@ -108,7 +141,7 @@ def _normalize_record(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "platform": platform,
         "data_mode": data_mode,
         "unique_key": unique_key,
-        "platform_user_id": author_id if author_id != unique_key and not unique_key.startswith("name:") else "",
+        "platform_user_id": author_id,
         "nickname": nickname,
         "avatar_url": _clean_text(record.get("avatar_url"), 500),
         "profile_url": profile_url,
@@ -128,10 +161,9 @@ def _normalize_record(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 def _fetch_evidences(conn: sqlite3.Connection, lead_id: int) -> List[Dict[str, Any]]:
     return [dict(row) for row in conn.execute(
-        "SELECT id, lead_id, text, author_region, keyword, nickname FROM ("
-        "  SELECT e.id, e.lead_id, e.text, e.author_region, e.keyword, l.nickname "
-        "  FROM evidences e JOIN leads l ON l.id = e.lead_id WHERE e.lead_id = ?"
-        ") ORDER BY id",
+        "SELECT e.id, e.lead_id, e.text, e.author_region, e.keyword, "
+        "e.video_title, e.video_url, e.captured_at, e.like_count, e.raw_json, l.nickname "
+        "FROM evidences e JOIN leads l ON l.id = e.lead_id WHERE e.lead_id = ? ORDER BY e.id",
         (lead_id,),
     )]
 
@@ -141,23 +173,47 @@ def _rescore_lead(conn: sqlite3.Connection, lead_id: int, settings: Dict[str, An
     if not lead:
         return
     evidences = _fetch_evidences(conn, lead_id)
-    result = score_lead(evidences, settings, bool(lead["is_creator"]))
+    manual_creator = lead["manual_creator"]
+    if manual_creator is not None:
+        creator_arg: Optional[bool] = bool(manual_creator)
+        effective_creator = bool(manual_creator)
+    else:
+        raw_creator = any(bool(_parse_json(ev.get("raw_json"), {}).get("is_creator")) for ev in evidences)
+        creator_arg = True if raw_creator else None
+        effective_creator = bool(raw_creator or looks_like_creator(lead["nickname"]))
+
+    result = score_lead(evidences, settings, is_creator=creator_arg)
+    manual_contact = _parse_json(lead["manual_contact_json"], {"phones": [], "wechat": [], "qq": []})
+    merged_contacts = merge_contacts([result["contacts"], manual_contact])
+    has_contact = 1 if contacts_count(merged_contacts) else 0
+    tags = list(result.get("tags") or [])
+    if has_contact and "留联系方式" not in tags:
+        tags.append("留联系方式")
     region = result["region"] or lead["region"]
+    best_ev = pick_best_evidence(evidences, settings)
+    summary_text = str(best_ev.get("text") or "") if best_ev else ""
+    summary_video_url = str(best_ev.get("video_url") or "") if best_ev else ""
+
     conn.execute(
         "UPDATE leads SET score = ?, grade = ?, contact_json = ?, has_contact = ?, "
         "signals_json = ?, persona = ?, need_type = ?, year_tag = ?, tags_json = ?, "
-        "region = ?, updated_at = ? WHERE id = ?",
+        "region = ?, is_creator = ?, is_noise = ?, summary_text = ?, summary_video_url = ?, "
+        "updated_at = ? WHERE id = ?",
         (
             result["score"],
             result["grade"],
-            _dumps(result["contacts"]),
-            1 if contacts_count(result["contacts"]) else 0,
+            _dumps(merged_contacts),
+            has_contact,
             _dumps(result["signals"]),
             result.get("persona") or "未识别",
             result.get("need_type") or "其他",
             result.get("year_tag") or "未提及",
-            _dumps(result.get("tags") or []),
+            _dumps(tags),
             region,
+            1 if effective_creator else 0,
+            1 if result.get("is_noise") else 0,
+            summary_text,
+            summary_video_url,
             _now(),
             lead_id,
         ),
@@ -252,6 +308,12 @@ def ingest_records(
     return stats
 
 
+def _truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _lead_filters(
     query: Optional[str] = None,
     grade: Optional[str] = None,
@@ -266,6 +328,9 @@ def _lead_filters(
     need_type: Optional[str] = None,
     year_tag: Optional[str] = None,
     ip_province: Optional[str] = None,
+    hide_noise: Optional[Any] = None,
+    hide_creator: Optional[Any] = None,
+    due_follow: Optional[Any] = None,
 ) -> Tuple[str, List[Any]]:
     clauses: List[str] = ["1 = 1"]
     params: List[Any] = []
@@ -273,14 +338,20 @@ def _lead_filters(
         like = f"%{query.strip()}%"
         clauses.append(
             "(l.nickname LIKE ? OR l.region LIKE ? OR l.source_keyword LIKE ? OR l.platform_user_id LIKE ? "
-            "OR l.note LIKE ? OR l.contact_json LIKE ? OR l.persona LIKE ? OR l.need_type LIKE ? "
-            "OR l.year_tag LIKE ? OR l.tags_json LIKE ? OR EXISTS ("
+            "OR l.note LIKE ? OR l.contact_json LIKE ? OR l.manual_contact_json LIKE ? OR l.persona LIKE ? "
+            "OR l.need_type LIKE ? OR l.year_tag LIKE ? OR l.tags_json LIKE ? OR EXISTS ("
             "SELECT 1 FROM evidences e WHERE e.lead_id = l.id AND (e.text LIKE ? OR e.keyword LIKE ?)))"
         )
-        params.extend([like] * 12)
-    if grade in ("A", "B", "C"):
-        clauses.append("l.grade = ?")
-        params.append(grade)
+        params.extend([like] * 13)
+    if grade:
+        grades = [g.strip().upper() for g in str(grade).split(",") if g.strip().upper() in ("A", "B", "C")]
+        if len(grades) == 1:
+            clauses.append("l.grade = ?")
+            params.append(grades[0])
+        elif len(grades) > 1:
+            marks = ",".join("?" for _ in grades)
+            clauses.append(f"l.grade IN ({marks})")
+            params.extend(grades)
     if status in VALID_STATUSES:
         clauses.append("l.status = ?")
         params.append(status)
@@ -316,19 +387,42 @@ def _lead_filters(
     if ip_province:
         clauses.append("(l.data_mode = 'demo' OR l.region LIKE ?)")
         params.append(f"{ip_province}%")
+    if _truthy(hide_noise):
+        clauses.append("l.is_noise = 0")
+    if _truthy(hide_creator):
+        clauses.append("l.is_creator = 0")
+    if _truthy(due_follow):
+        clauses.append(
+            "(l.next_follow_at != '' AND substr(l.next_follow_at, 1, 10) <= ? "
+            "AND l.status NOT IN ('converted', 'invalid'))"
+        )
+        params.append(_local_today_str())
     return " AND ".join(clauses), params
 
 
 def _serialize_lead(row: sqlite3.Row, with_latest: bool = True) -> Dict[str, Any]:
     item = dict(row)
     item["contact"] = _parse_json(item.pop("contact_json", "{}"), {"phones": [], "wechat": [], "qq": []})
+    item["manual_contact"] = _parse_json(item.pop("manual_contact_json", "{}"), {"phones": [], "wechat": [], "qq": []})
     item["signals"] = _parse_json(item.pop("signals_json", "[]"), [])
     item["tags"] = _parse_json(item.pop("tags_json", "[]"), [])
     item["advice"] = NEED_ADVICE.get(item.get("need_type") or "其他", NEED_ADVICE["其他"])
     item["is_creator"] = bool(item.get("is_creator"))
+    item["manual_creator"] = None if item.get("manual_creator") is None else bool(item["manual_creator"])
+    item["is_noise"] = bool(item.get("is_noise"))
     item["has_contact"] = bool(item.get("has_contact"))
-    if not with_latest:
+    item["has_manual_contact"] = contacts_count(item["manual_contact"]) > 0
+    item["next_follow_at"] = str(item.get("next_follow_at") or "")
+    summary_text = str(item.pop("summary_text", "") or "")
+    summary_video_url = str(item.pop("summary_video_url", "") or "")
+    if with_latest:
+        if summary_text:
+            item["latest_text"] = summary_text
+        if summary_video_url:
+            item["latest_video_url"] = summary_video_url
+    else:
         item.pop("latest_text", None)
+        item.pop("latest_video_url", None)
     return item
 
 
@@ -345,6 +439,9 @@ def list_leads(
     persona: Optional[str] = None,
     need_type: Optional[str] = None,
     year_tag: Optional[str] = None,
+    hide_noise: Optional[Any] = None,
+    hide_creator: Optional[Any] = None,
+    due_follow: Optional[Any] = None,
     sort: str = "score",
     page: int = 1,
     page_size: int = 20,
@@ -354,6 +451,7 @@ def list_leads(
         query=query, grade=grade, status=status, region=region, keyword=keyword,
         has_contact=has_contact, data_mode=data_mode, min_score=min_score,
         persona=persona, need_type=need_type, year_tag=year_tag,
+        hide_noise=hide_noise, hide_creator=hide_creator, due_follow=due_follow,
         ip_province=(
             str(settings.get("province") or "湖南")
             if settings.get("only_target_province", True) else None
@@ -363,6 +461,7 @@ def list_leads(
         "score": "l.score DESC, l.last_seen DESC",
         "last_seen": "l.last_seen DESC, l.score DESC",
         "created_at": "l.created_at DESC, l.id DESC",
+        "next_follow": "CASE WHEN l.next_follow_at = '' THEN 1 ELSE 0 END ASC, l.next_follow_at ASC, l.score DESC",
     }.get(sort, "l.score DESC, l.last_seen DESC")
     page = max(1, int(page))
     page_size = min(100, max(1, int(page_size)))
@@ -388,6 +487,7 @@ def get_lead(conn: sqlite3.Connection, lead_id: int) -> Dict[str, Any]:
     row = conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
     if not row:
         raise ServiceError("线索不存在")
+    settings = db.get_settings(conn)
     item = _serialize_lead(row, with_latest=False)
     evidences = conn.execute(
         "SELECT id, task_id, video_id, video_url, video_title, keyword, text, author_region, "
@@ -395,6 +495,13 @@ def get_lead(conn: sqlite3.Connection, lead_id: int) -> Dict[str, Any]:
         (lead_id,),
     ).fetchall()
     item["evidences"] = [dict(e) for e in evidences]
+    logs = conn.execute(
+        "SELECT id, status_from, status_to, content, next_follow_at, created_at "
+        "FROM follow_logs WHERE lead_id = ? ORDER BY created_at DESC, id DESC LIMIT 30",
+        (lead_id,),
+    ).fetchall()
+    item["follow_logs"] = [dict(log_row) for log_row in logs]
+    item["scripts"] = generate_scripts(item, item["evidences"], settings)
     return item
 
 
@@ -402,15 +509,66 @@ def update_lead(conn: sqlite3.Connection, lead_id: int, changes: Dict[str, Any])
     existing = conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
     if not existing:
         raise ServiceError("线索不存在")
+
+    old_status = str(existing["status"])
+    new_status = old_status
+    old_note = str(existing["note"] or "")
+    new_note = old_note
+    old_next = str(existing["next_follow_at"] or "")
+    new_next = old_next
+    needs_rescore = False
+
     if "status" in changes:
         if changes["status"] not in VALID_STATUSES:
             raise ServiceError("无效的跟进状态")
-        conn.execute("UPDATE leads SET status = ?, updated_at = ? WHERE id = ?", (changes["status"], _now(), lead_id))
+        new_status = str(changes["status"])
+        conn.execute("UPDATE leads SET status = ?, updated_at = ? WHERE id = ?", (new_status, _now(), lead_id))
     if "note" in changes:
+        new_note = _clean_text(changes["note"], 1000)
         conn.execute(
             "UPDATE leads SET note = ?, updated_at = ? WHERE id = ?",
-            (_clean_text(changes["note"], 1000), _now(), lead_id),
+            (new_note, _now(), lead_id),
         )
+    if "next_follow_at" in changes:
+        raw_next = _clean_text(changes["next_follow_at"], 25)
+        if raw_next and not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?", raw_next):
+            raise ServiceError("回访时间格式不正确（示例：2027-01-15）")
+        new_next = raw_next
+        conn.execute(
+            "UPDATE leads SET next_follow_at = ?, updated_at = ? WHERE id = ?",
+            (new_next, _now(), lead_id),
+        )
+    if "manual_contact" in changes:
+        cleaned_contact = _clean_manual_contact(changes["manual_contact"])
+        conn.execute(
+            "UPDATE leads SET manual_contact_json = ?, updated_at = ? WHERE id = ?",
+            (_dumps(cleaned_contact), _now(), lead_id),
+        )
+        needs_rescore = True
+    if "manual_creator" in changes:
+        raw_mc = changes["manual_creator"]
+        mc_val = None if raw_mc is None or raw_mc == "" else (1 if _truthy(raw_mc) else 0)
+        conn.execute(
+            "UPDATE leads SET manual_creator = ?, updated_at = ? WHERE id = ?",
+            (mc_val, _now(), lead_id),
+        )
+        needs_rescore = True
+
+    explicit_log = _clean_text(changes.get("follow_log"), 500) if "follow_log" in changes else ""
+    status_changed = new_status != old_status
+    note_changed = ("note" in changes) and (new_note != old_note) and bool(new_note)
+    next_changed = ("next_follow_at" in changes) and (new_next != old_next) and bool(new_next)
+    if explicit_log or status_changed or note_changed or next_changed:
+        log_content = explicit_log or (new_note if note_changed else "")
+        conn.execute(
+            "INSERT INTO follow_logs(lead_id, status_from, status_to, content, next_follow_at, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (lead_id, old_status, new_status, log_content, new_next if next_changed else "", _now()),
+        )
+
+    if needs_rescore:
+        _rescore_lead(conn, lead_id, db.get_settings(conn))
+
     return get_lead(conn, lead_id)
 
 
@@ -436,6 +594,22 @@ def delete_demo_data(conn: sqlite3.Connection) -> Dict[str, int]:
     return {"deleted_leads": cursor.rowcount}
 
 
+def cleanup_expired_leads(conn: sqlite3.Connection, dry_run: bool = False) -> Dict[str, Any]:
+    """按 keep_days 清理过期低意向（C 类、未跟进/无效、无备注、无联系方式）的真实线索。"""
+    settings = db.get_settings(conn)
+    keep_days = max(1, int(settings.get("keep_days", 90)))
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=keep_days)).isoformat(timespec="seconds")
+    where = (
+        "data_mode = 'real' AND grade = 'C' AND status IN ('new', 'invalid') "
+        "AND note = '' AND has_contact = 0 AND last_seen < ?"
+    )
+    count = int(conn.execute(f"SELECT COUNT(*) AS c FROM leads WHERE {where}", (cutoff,)).fetchone()["c"])
+    if dry_run:
+        return {"count": count, "keep_days": keep_days, "cutoff": cutoff}
+    cursor = conn.execute(f"DELETE FROM leads WHERE {where}", (cutoff,))
+    return {"deleted": cursor.rowcount, "keep_days": keep_days, "cutoff": cutoff}
+
+
 def _export_rows(conn: sqlite3.Connection, filters: Dict[str, Any]):
     filters.pop("sort", None)
     filters.pop("page", None)
@@ -446,6 +620,8 @@ def _export_rows(conn: sqlite3.Connection, filters: Dict[str, Any]):
         region=filters.get("region"), keyword=filters.get("keyword"), has_contact=filters.get("has_contact"),
         data_mode=filters.get("data_mode"), min_score=filters.get("min_score"),
         persona=filters.get("persona"), need_type=filters.get("need_type"), year_tag=filters.get("year_tag"),
+        hide_noise=filters.get("hide_noise"), hide_creator=filters.get("hide_creator"),
+        due_follow=filters.get("due_follow"),
         ip_province=(
             str(settings.get("province") or "湖南")
             if settings.get("only_target_province", True) else None
@@ -480,8 +656,8 @@ def export_leads_csv(conn: sqlite3.Connection, **filters: Any) -> str:
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     writer.writerow([
-        "线索ID", "昵称", "意向等级", "意向分", "跟进状态", "地域", "手机号", "微信号", "QQ",
-        "抖音用户ID", "主页链接", "来源关键词", "最新评论", "评论视频", "评分依据",
+        "线索ID", "昵称", "意向等级", "意向分", "跟进状态", "下次回访", "地域", "手机号", "微信号", "QQ",
+        "抖音用户ID", "主页链接", "来源关键词", "代表评论", "评论视频", "评分依据",
         "人群分类", "核心需求", "目标年份", "详细标签", "建议跟进策略",
         "首次发现", "最近发现", "备注", "数据模式",
     ])
@@ -490,7 +666,7 @@ def export_leads_csv(conn: sqlite3.Connection, **filters: Any) -> str:
         contacts = item["contact"]
         writer.writerow([
             item["id"], item["nickname"], item["grade"], item["score"],
-            STATUS_LABELS.get(item["status"], item["status"]), item["region"],
+            STATUS_LABELS.get(item["status"], item["status"]), item.get("next_follow_at", ""), item["region"],
             " / ".join(contacts.get("phones", [])), " / ".join(contacts.get("wechat", [])),
             " / ".join(contacts.get("qq", [])), item["platform_user_id"], item["profile_url"],
             item["source_keyword"], item.get("latest_text", ""), item.get("latest_video_url", ""),
@@ -510,9 +686,9 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
     builder = XlsxBuilder()
 
     detail_headers = [
-        "线索ID", "昵称", "意向等级", "意向分", "跟进状态", "人群分类", "核心需求", "目标年份",
+        "线索ID", "昵称", "意向等级", "意向分", "跟进状态", "下次回访", "人群分类", "核心需求", "目标年份",
         "IP属地/地域", "手机号", "微信号", "QQ", "抖音用户ID", "主页链接", "来源关键词",
-        "最新评论", "评论视频", "详细标签", "评分依据", "建议跟进策略", "首次发现", "最近发现",
+        "代表评论", "评论视频", "详细标签", "评分依据", "建议跟进策略", "首次发现", "最近发现",
         "跟进备注", "数据模式",
     ]
     detail_rows: List[List[Any]] = [detail_headers]
@@ -521,7 +697,7 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
         contacts = item["contact"]
         detail_rows.append([
             int(item["id"]), item["nickname"], item["grade"], int(item["score"]),
-            STATUS_LABELS.get(item["status"], item["status"]),
+            STATUS_LABELS.get(item["status"], item["status"]), item.get("next_follow_at", ""),
             item.get("persona", ""), item.get("need_type", ""), item.get("year_tag", ""),
             item["region"], " / ".join(contacts.get("phones", [])),
             " / ".join(contacts.get("wechat", [])), " / ".join(contacts.get("qq", [])),
@@ -535,7 +711,7 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
         ])
     builder.add_sheet(
         "线索明细", detail_rows,
-        widths=[8, 18, 9, 8, 10, 16, 12, 10, 13, 16, 16, 12, 22, 32, 16, 46, 32, 28, 40, 46, 18, 18, 26, 10],
+        widths=[8, 18, 9, 8, 10, 14, 16, 12, 10, 13, 16, 16, 12, 22, 32, 16, 46, 32, 28, 40, 46, 18, 18, 26, 10],
         autofilter=True,
     )
 
@@ -561,7 +737,11 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
         ("意向等级", filters.get("grade")), ("跟进状态", filters.get("status")),
         ("人群分类", filters.get("persona")), ("核心需求", filters.get("need_type")),
         ("目标年份", filters.get("year_tag")), ("数据模式", filters.get("data_mode")),
-        ("来源关键词", filters.get("keyword")), ("关键词搜索", filters.get("query")),
+        ("地域筛选", filters.get("region")), ("来源关键词", filters.get("keyword")),
+        ("关键词搜索", filters.get("query")),
+        ("隐藏水评", "是" if _truthy(filters.get("hide_noise")) else ""),
+        ("排除机构号", "是" if _truthy(filters.get("hide_creator")) else ""),
+        ("待回访", "是" if _truthy(filters.get("due_follow")) else ""),
     ]
     active_filters = [f"{label}={value}" for label, value in filter_labels if value]
     only_ip = bool(settings.get("only_target_province", True))
@@ -582,19 +762,28 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
         ["目标届别", f"{settings.get('target_year', 2027)} 届 · {settings.get('province', '湖南')}"],
         ["说明-1", "「线索明细」按当前筛选条件导出；「分类统计」按当前系统范围（含 IP 限制）整体统计。"],
         ["说明-2", "抖音仅公开省级 IP 属地，系统不获取、不保存精确 IP 地址。"],
-        ["说明-3", "联系方式来自公开评论，请妥善保管本文件并在必要时及时删除。"],
+        ["说明-3", "联系方式包含公开评论提取及人工补录，请妥善保管本文件并在必要时及时删除。"],
     ])
     builder.add_sheet("导出说明", info_rows, widths=[22, 88], autofilter=False)
     return builder.to_bytes()
 
 
 def list_keywords(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    settings = db.get_settings(conn)
+    province = str(settings.get("province") or "湖南")
+    only_ip = bool(settings.get("only_target_province", True))
+    if only_ip:
+        scope_sql = "(l.data_mode = 'demo' OR l.region LIKE ?)"
+        scope_params: List[Any] = [f"{province}%", f"{province}%"]
+    else:
+        scope_sql = "1 = 1"
+        scope_params = []
     rows = conn.execute(
         "SELECT k.*, "
-        "(SELECT COUNT(*) FROM evidences e WHERE e.keyword = k.keyword) AS evidence_count, "
-        "(SELECT COUNT(DISTINCT e.lead_id) FROM evidences e WHERE e.keyword = k.keyword AND e.lead_id IN "
-        " (SELECT id FROM leads WHERE grade IN ('A','B'))) AS qualified_count "
-        "FROM keywords k ORDER BY k.enabled DESC, k.priority ASC, k.id DESC"
+        f"(SELECT COUNT(*) FROM evidences e JOIN leads l ON l.id = e.lead_id WHERE e.keyword = k.keyword AND {scope_sql}) AS evidence_count, "
+        f"(SELECT COUNT(DISTINCT e.lead_id) FROM evidences e JOIN leads l ON l.id = e.lead_id WHERE e.keyword = k.keyword AND {scope_sql} AND l.grade IN ('A','B')) AS qualified_count "
+        "FROM keywords k ORDER BY k.enabled DESC, k.priority ASC, k.id DESC",
+        scope_params,
     ).fetchall()
     result = []
     for row in rows:
@@ -646,7 +835,7 @@ def keyword_suggestions(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
     suggestions = [
         f"{year}{province}单招", f"{year}{province}高职单招", f"{province}单招报名时间",
         f"{province}单招考试科目", f"{province}单招院校推荐", f"{province}单招分数线",
-        f"中专升{province}大专", f"职高升大专", f"往届生{province}单招", f"社会考生单招",
+        f"中专升{province}大专", "职高升大专", f"往届生{province}单招", "社会考生单招",
         f"{province}对口升学", "单招备考", "单招报名流程", "高职单招面试",
     ]
     existing = {row["keyword"] for row in conn.execute("SELECT keyword FROM keywords")}
@@ -665,7 +854,11 @@ def _task_defaults() -> Dict[str, Any]:
         "max_videos": int(settings["max_videos_per_keyword"]),
         "max_comments": int(settings["max_comments_per_video"]),
         "include_replies": True,
+        "max_reply_expands": 5,
         "wait_captcha": True,
+        "sort_type": "0",
+        "publish_time": "0",
+        "skip_recent_hours": 24,
     }
 
 
@@ -707,16 +900,37 @@ def create_task(conn: sqlite3.Connection, payload: Dict[str, Any]) -> Dict[str, 
         "max_videos": int(settings.get("max_videos_per_keyword", 12)),
         "max_comments": int(settings.get("max_comments_per_video", 80)),
         "include_replies": True,
+        "max_reply_expands": 5,
         "wait_captcha": True,
+        "sort_type": "0",
+        "publish_time": "0",
+        "skip_recent_hours": 24,
     }
     incoming_config = payload.get("config") or {}
     config = dict(defaults)
-    for key in ("max_videos", "max_comments"):
+    limits = {
+        "max_videos": (1, 200),
+        "max_comments": (1, 500),
+        "skip_recent_hours": (0, 720),
+        "max_reply_expands": (0, 20),
+    }
+    for key, (low, high) in limits.items():
         if key in incoming_config:
-            config[key] = min(200, max(1, int(incoming_config[key])))
+            try:
+                config[key] = min(high, max(low, int(incoming_config[key])))
+            except (TypeError, ValueError):
+                pass
     for key in ("include_replies", "wait_captcha"):
         if key in incoming_config:
             config[key] = bool(incoming_config[key])
+    if "sort_type" in incoming_config:
+        val = str(incoming_config["sort_type"])
+        if val in VALID_SORT_TYPES:
+            config["sort_type"] = val
+    if "publish_time" in incoming_config:
+        val = str(incoming_config["publish_time"])
+        if val in VALID_PUBLISH_TIMES:
+            config["publish_time"] = val
     name = _clean_text(payload.get("name"), 80) or f"{'演示采集' if mode == 'demo' else '抖音采集'} · {datetime.now().strftime('%m-%d %H:%M')}"
     cursor = conn.execute(
         "INSERT INTO tasks(name, mode, keywords_json, config_json, status, stats_json, created_at) "
@@ -836,6 +1050,23 @@ def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
     contact_count = conn.execute(
         f"SELECT COUNT(*) AS c FROM leads l WHERE {scope} AND l.has_contact = 1", scope_params
     ).fetchone()["c"]
+    due_follow = conn.execute(
+        f"SELECT COUNT(*) AS c FROM leads l WHERE {scope} "
+        "AND l.next_follow_at != '' AND substr(l.next_follow_at, 1, 10) <= ? "
+        "AND l.status NOT IN ('converted', 'invalid')",
+        scope_params + [_local_today_str()],
+    ).fetchone()["c"]
+    priority_new = conn.execute(
+        f"SELECT COUNT(*) AS c FROM leads l WHERE {scope} "
+        "AND l.grade IN ('A', 'B') AND l.status = 'new' AND l.is_creator = 0",
+        scope_params,
+    ).fetchone()["c"]
+    noise_count = conn.execute(
+        f"SELECT COUNT(*) AS c FROM leads l WHERE {scope} AND l.is_noise = 1", scope_params
+    ).fetchone()["c"]
+    creator_count = conn.execute(
+        f"SELECT COUNT(*) AS c FROM leads l WHERE {scope} AND l.is_creator = 1", scope_params
+    ).fetchone()["c"]
     evidences = conn.execute(
         f"SELECT COUNT(*) AS c FROM evidences e JOIN leads l ON l.id = e.lead_id WHERE {scope}",
         scope_params,
@@ -890,6 +1121,10 @@ def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
             "grade_c": grades["C"],
             "contact_count": contact_count,
             "has_contact": contact_count,
+            "due_follow": due_follow,
+            "priority_new": priority_new,
+            "noise_count": noise_count,
+            "creator_count": creator_count,
             "excluded_region": excluded_region,
             "today_new": today_new,
             "evidences": evidences,
@@ -907,7 +1142,7 @@ def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
         "keywords_stats": {"enabled": enabled_keywords, "total": total_keywords},
         "settings": settings,
         "ip_scope": {"only_target_province": only_ip, "province": province, "excluded_region": excluded_region},
-        "meta": {"provinces": PROVINCES, "today": datetime.now().strftime("%Y-%m-%d")},
+        "meta": {"provinces": PROVINCES, "today": _local_today_str()},
     }
 
 
@@ -917,15 +1152,21 @@ def rescore_all(conn: sqlite3.Connection) -> int:
     ids = [row["id"] for row in conn.execute("SELECT id FROM leads")]
     for lead_id in ids:
         _rescore_lead(conn, lead_id, settings)
+    db.set_meta(conn, "scoring_version", CURRENT_SCORING_VERSION)
     return len(ids)
 
 
 def refresh_unclassified(conn: sqlite3.Connection) -> int:
-    """为旧数据库迁移后缺少分类字段的线索补算分类。"""
+    """当评分规则版本升级或旧库缺少分类字段时补算，避免每次启动重复重算。"""
+    current_version = int(db.get_meta(conn, "scoring_version", 0) or 0)
+    if current_version < CURRENT_SCORING_VERSION:
+        count = rescore_all(conn)
+        return count
     rows = conn.execute(
-        "SELECT id FROM leads WHERE persona = '' OR need_type = '' OR year_tag = '' "
-        "OR tags_json = '' OR tags_json = '[]'"
+        "SELECT id FROM leads WHERE persona = '' OR need_type = '' OR year_tag = ''"
     ).fetchall()
+    if not rows:
+        return 0
     settings = db.get_settings(conn)
     for row in rows:
         _rescore_lead(conn, int(row["id"]), settings)
@@ -993,9 +1234,7 @@ def save_settings(conn: sqlite3.Connection, changes: Dict[str, Any]) -> Dict[str
     saved = db.update_settings(conn, clean)
     scoring_keys = {"target_year", "province", "grade_a", "grade_b"}
     if scoring_keys.intersection(clean):
-        ids = [row["id"] for row in conn.execute("SELECT id FROM leads")]
-        for lead_id in ids:
-            _rescore_lead(conn, lead_id, saved)
+        rescore_all(conn)
     return saved
 
 
