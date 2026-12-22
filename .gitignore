@@ -10,4 +10,5 @@ data/exports/
 data/chrome-profile/
 data/server.log
 data/server.pid
+handoff/
 .DS_Store
