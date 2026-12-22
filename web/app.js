@@ -1712,7 +1712,10 @@
       $("#btnCreateTask").innerHTML = `${icon("play")}开始演示采集`;
     } else {
       const missing = state.system && state.system.playwright_installed === false;
-      hint.textContent = missing ? "真实采集依赖尚未安装。请先在终端运行 ./start.sh install-collector，安装完成后再发起。" : "真实模式会自动跳过外省视频与冷却期内重复视频；首次使用请在“系统设置”打开 Chrome 扫码登录。";
+      const isWin = state.system && String(state.system.platform || "").toLowerCase() === "windows";
+      hint.textContent = missing
+        ? (isWin ? "真实采集依赖尚未安装。请先双击项目目录下的「1_首次安装.bat」，完成后再发起。" : "真实采集依赖尚未安装。请先在终端运行 ./start.sh install-collector，安装完成后再发起。")
+        : "真实模式会自动跳过外省视频与冷却期内重复视频；首次使用请在“系统设置”打开 Chrome 扫码登录。";
       $("#btnCreateTask").innerHTML = `${icon("radar")}开始真实采集`;
     }
   }
@@ -1794,7 +1797,11 @@
   async function submitTaskForm(event) {
     event.preventDefault();
     const mode = currentTaskMode();
-    if (mode === "real" && state.system && state.system.playwright_installed === false) { toast("尚未安装 Playwright，请先在终端运行 ./start.sh install-collector", "error", 4800); return; }
+    if (mode === "real" && state.system && state.system.playwright_installed === false) {
+      const isWin = String(state.system.platform || "").toLowerCase() === "windows";
+      toast(isWin ? "尚未安装 Playwright，请先双击「1_首次安装.bat」" : "尚未安装 Playwright，请先在终端运行 ./start.sh install-collector", "error", 4800);
+      return;
+    }
     const keywords = Array.from(state.selectedTaskKeywords);
     if (!keywords.length) { toast("请至少选择一个关键词", "warn"); return; }
     const button = $("#btnCreateTask"), original = button.innerHTML;
@@ -1951,6 +1958,8 @@
     const info = state.system;
     if (!info) { holder.innerHTML = `<div class="empty-compact">正在检查运行环境…</div>`; return; }
     const missing = !info.playwright_installed;
+    const isWin = String(info.platform || "").toLowerCase() === "windows";
+    const installHint = isWin ? "1_首次安装.bat" : "./start.sh install-collector";
     let loginText = "尚未登录";
     let loginClass = "";
     if (info.chrome_cookies_exists) {
@@ -1959,7 +1968,12 @@
     } else if (info.chrome_profile_exists) {
       loginText = "目录已建，待扫码登录";
     }
-    holder.innerHTML = `<div class="sys-row"><span class="k">运行环境</span><span class="v">Python ${esc(info.python)} · ${esc(info.platform)}</span></div><div class="sys-row"><span class="k">本地数据库</span><span class="v sys-ok">已就绪</span></div><div class="sys-row"><span class="k">Playwright 采集依赖</span><span class="v ${missing ? "sys-bad" : "sys-ok"}">${missing ? "未安装" : "已安装"}</span></div><div class="sys-row"><span class="k">抖音登录态</span><span class="v ${loginClass}">${esc(loginText)}</span></div><div class="sys-row"><span class="k">控制台版本</span><span class="v">v${esc(info.version)}</span></div>${missing ? `<div class="code-line" style="margin-top:10px"><span>./start.sh install-collector</span><button type="button" class="copy-cmd" data-copy="./start.sh install-collector">复制</button></div>` : ""}`;
+    const browserRow = info.browser_found === undefined
+      ? ""
+      : `<div class="sys-row"><span class="k">本机浏览器</span><span class="v ${info.browser_found ? "sys-ok" : "sys-bad"}">${info.browser_found ? esc(info.browser_name || "Chrome / Edge") : "未检测到 Chrome / Edge"}</span></div>`;
+    holder.innerHTML = `<div class="sys-row"><span class="k">运行环境</span><span class="v">Python ${esc(info.python)} · ${esc(info.platform)}</span></div><div class="sys-row"><span class="k">本地数据库</span><span class="v sys-ok">已就绪</span></div>${browserRow}<div class="sys-row"><span class="k">Playwright 采集依赖</span><span class="v ${missing ? "sys-bad" : "sys-ok"}">${missing ? "未安装" : "已安装"}</span></div><div class="sys-row"><span class="k">抖音登录态</span><span class="v ${loginClass}">${esc(loginText)}</span></div><div class="sys-row"><span class="k">控制台版本</span><span class="v">v${esc(info.version)}</span></div>${missing ? `<div class="code-line" style="margin-top:10px"><span>${esc(installHint)}</span><button type="button" class="copy-cmd" data-copy="${esc(installHint)}">复制</button></div>` : ""}`;
+    const loginCallout = $("#loginCmdCallout");
+    if (loginCallout) loginCallout.classList.toggle("hidden", isWin);
     const openBtn = $("#btnOpenLogin");
     if (openBtn) openBtn.disabled = missing;
   }

@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app import db, service, stopflag  # noqa: E402
+from app import db, platform_utils, service, stopflag  # noqa: E402
+from app.config import LOG_DIR  # noqa: E402
 from app.demo import demo_records  # noqa: E402
 
 
@@ -19,8 +20,8 @@ def _handle_stop(signum, frame):  # type: ignore[no-untyped-def]
     stopflag.request_stop()
 
 
-signal.signal(signal.SIGTERM, _handle_stop)
-signal.signal(signal.SIGINT, _handle_stop)
+platform_utils.ensure_utf8_stdio()
+platform_utils.register_stop_signals(_handle_stop)
 
 
 def run_demo_task(task_id: int) -> int:
@@ -77,36 +78,44 @@ def run_demo_task(task_id: int) -> int:
 
 
 def main() -> int:
+    platform_utils.ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="单招线索雷达采集任务工作进程")
     parser.add_argument("--task-id", type=int, required=True)
     args = parser.parse_args()
+    stop_path = platform_utils.stop_flag_path(LOG_DIR, args.task_id)
+    stopflag.reset()
+    stopflag.bind_stop_file(stop_path)
     db.init_db()
     with db.session() as conn:
         task = service.get_task(conn, args.task_id)
-    if task["mode"] == "demo":
-        return run_demo_task(args.task_id)
     try:
-        from collector.douyin_collector import run_task
-    except ModuleNotFoundError as exc:
-        with db.session() as conn:
-            service.update_task(
-                conn, args.task_id, status="failed", finished=True,
-                error=str(exc), failure_reason=str(exc),
-            )
-        print(f"无法加载抖音采集器：{exc}", flush=True)
-        return 1
-    try:
-        return int(run_task(args.task_id) or 0)
-    except Exception as exc:  # 采集器内部会尽量自行更新状态，这里兜底
-        with db.session() as conn:
-            current = service.get_task(conn, args.task_id)
-            if service.is_task_active(current):
+        if task["mode"] == "demo":
+            return run_demo_task(args.task_id)
+        try:
+            from collector.douyin_collector import run_task
+        except ModuleNotFoundError as exc:
+            with db.session() as conn:
                 service.update_task(
                     conn, args.task_id, status="failed", finished=True,
                     error=str(exc), failure_reason=str(exc),
                 )
-        print(f"任务异常退出：{exc}", flush=True)
-        return 1
+            print(f"无法加载抖音采集器：{exc}", flush=True)
+            return 1
+        try:
+            return int(run_task(args.task_id) or 0)
+        except Exception as exc:  # 采集器内部会尽量自行更新状态，这里兜底
+            with db.session() as conn:
+                current = service.get_task(conn, args.task_id)
+                if service.is_task_active(current):
+                    service.update_task(
+                        conn, args.task_id, status="failed", finished=True,
+                        error=str(exc), failure_reason=str(exc),
+                    )
+            print(f"任务异常退出：{exc}", flush=True)
+            return 1
+    finally:
+        platform_utils.clear_stop_flag(stop_path)
+        stopflag.reset()
 
 
 if __name__ == "__main__":

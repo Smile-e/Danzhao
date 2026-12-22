@@ -28,6 +28,30 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+def checkpoint_wal(db_path: Any = None) -> Dict[str, Any]:
+    """安全执行 SQLite WAL TRUNCATE 检查点，确保停服前全部数据落盘。"""
+    target = DB_PATH if db_path is None else db_path
+    try:
+        from pathlib import Path
+        target_path = Path(target)
+        if not target_path.exists():
+            return {"ok": True, "skipped": True}
+        conn = sqlite3.connect(str(target_path), timeout=15)
+        try:
+            conn.execute("PRAGMA busy_timeout = 15000")
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            return {
+                "ok": True,
+                "busy": int(row[0]) if row else 0,
+                "log": int(row[1]) if row else 0,
+                "checkpointed": int(row[2]) if row else 0,
+            }
+        finally:
+            conn.close()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 @contextmanager
 def session() -> Iterator[sqlite3.Connection]:
     conn = connect()

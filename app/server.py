@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,9 +24,24 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app import db, service  # noqa: E402
-from app.config import LOG_DIR, WEB_DIR  # noqa: E402
+from app import __version__, db, platform_utils, service  # noqa: E402
+from app.config import APP_NAME, DATA_DIR, LOG_DIR, PID_FILE, PROFILE_DIR, SHUTDOWN_FLAG_FILE, WEB_DIR  # noqa: E402
 from app.demo import seed_demo  # noqa: E402
+
+STATIC_MIME_TYPES = {
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".css": "text/css",
+    ".js": "application/javascript",
+    ".mjs": "application/javascript",
+    ".json": "application/json",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+}
 
 
 class TaskManager:
@@ -41,7 +57,7 @@ class TaskManager:
     def launch_login(self) -> Dict[str, Any]:
         import importlib.util
         if importlib.util.find_spec("playwright") is None:
-            raise service.ServiceError("尚未安装 Playwright，请先在终端运行 ./start.sh install-collector")
+            raise service.ServiceError(f"尚未安装 Playwright，{platform_utils.install_hint_text()}")
         with self._lock:
             if self._login_process is not None and self._login_process.poll() is None:
                 raise service.ServiceError("抖音登录窗口已打开，请在弹出的 Chrome 中完成登录")
@@ -54,17 +70,14 @@ class TaskManager:
                 ).fetchone()
                 if active_real:
                     raise service.ServiceError(f"真实采集任务 #{active_real['id']} 正在使用浏览器，请等待结束后再登录")
-            env = os.environ.copy()
-            env["PYTHONUNBUFFERED"] = "1"
-            existing_pythonpath = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = str(ROOT) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+            env = platform_utils.subprocess_env(ROOT)
             log_path = LOG_DIR / "login.log"
             log_file = open(log_path, "ab", buffering=0)
             try:
                 proc = subprocess.Popen(
-                    [sys.executable, "-m", "collector.douyin_collector", "--login", "--wait-close"],
+                    [sys.executable, "-X", "utf8", "-u", "-m", "collector.douyin_collector", "--login", "--wait-close"],
                     cwd=str(ROOT), stdout=log_file, stderr=subprocess.STDOUT, env=env,
-                    start_new_session=True,
+                    **platform_utils.popen_kwargs(new_group=True, hide_console=True),
                 )
             except Exception:
                 log_file.close()
@@ -100,16 +113,14 @@ class TaskManager:
                     stats={**task.get("stats", {}), "progress": 0, "message": "任务已进入队列"},
                     error="", failure_reason="",
                 )
-            env = os.environ.copy()
-            env["PYTHONUNBUFFERED"] = "1"
-            existing_pythonpath = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = str(ROOT) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+            platform_utils.clear_stop_flag(platform_utils.stop_flag_path(LOG_DIR, task_id))
+            env = platform_utils.subprocess_env(ROOT)
             log_file = open(log_path, "ab", buffering=0)
             try:
                 process = subprocess.Popen(
-                    [sys.executable, "-m", "app.worker", "--task-id", str(task_id)],
+                    [sys.executable, "-X", "utf8", "-u", "-m", "app.worker", "--task-id", str(task_id)],
                     cwd=str(ROOT), stdout=log_file, stderr=subprocess.STDOUT, env=env,
-                    start_new_session=True,
+                    **platform_utils.popen_kwargs(new_group=True, hide_console=True),
                 )
             except Exception:
                 log_file.close()
@@ -162,24 +173,13 @@ class TaskManager:
                 stats={**task.get("stats", {}), "message": "正在停止任务…"},
             )
             pid = task.get("pid")
+        stop_path = platform_utils.stop_flag_path(LOG_DIR, task_id)
+        platform_utils.write_stop_flag(stop_path)
         with self._lock:
             entry = self._processes.get(task_id)
             process = entry[0] if entry else None
-        if process is not None and process.poll() is None:
-            process.terminate()
-            deadline = time.time() + 4.0
-            while time.time() < deadline and process.poll() is None:
-                time.sleep(0.15)
-            if process.poll() is None:
-                try:
-                    process.kill()
-                except Exception:
-                    pass
-        elif pid:
-            try:
-                os.kill(int(pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError, ValueError):
-                pass
+        platform_utils.terminate_process_tree(process, pid=pid, timeout=4.0)
+        platform_utils.clear_stop_flag(stop_path)
         time.sleep(0.4)
         with db.session() as conn:
             current = service.get_task(conn, task_id)
@@ -229,35 +229,37 @@ class TaskManager:
         with self._lock:
             entries = list(self._processes.items())
             login_proc = self._login_process
-        for _, (process, log_file) in entries:
+        for task_id, (process, log_file) in entries:
+            stop_path = platform_utils.stop_flag_path(LOG_DIR, task_id)
+            platform_utils.write_stop_flag(stop_path)
             if process.poll() is None:
-                try:
-                    process.terminate()
-                except Exception:
-                    pass
+                platform_utils.terminate_process_tree(process, timeout=2.0)
+            platform_utils.clear_stop_flag(stop_path)
             try:
                 log_file.close()
             except Exception:
                 pass
         if login_proc is not None and login_proc.poll() is None:
-            try:
-                login_proc.terminate()
-            except Exception:
-                pass
+            platform_utils.terminate_process_tree(login_proc, timeout=1.5)
 
 
 class RadarServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address: Tuple[str, int]) -> None:
+    def __init__(self, address: Tuple[str, int], instance_id: Optional[str] = None) -> None:
         super().__init__(address, RadarHandler)
         self.task_manager = TaskManager()
         self.bound_port = address[1]
+        self.instance_id = instance_id or uuid.uuid4().hex
+        self.pid = os.getpid()
+        self.root_dir = ROOT.resolve()
+        self.data_dir = DATA_DIR.resolve()
+        self.db_path = db.DB_PATH.resolve()
 
 
 class RadarHandler(BaseHTTPRequestHandler):
-    server_version = "DanZhaoRadar/1.0"
+    server_version = f"DanZhaoRadar/{__version__}"
 
     @property
     def manager(self) -> TaskManager:
@@ -353,14 +355,21 @@ class RadarHandler(BaseHTTPRequestHandler):
     def _route_api(self, method: str, path: str, query: Dict[str, str], payload: Dict[str, Any]) -> None:
         if method == "GET" and path == "/api/health":
             with db.session() as conn:
-                self._json(service.health(conn))
+                base = service.health(conn)
+            self._json({
+                **base,
+                "version": __version__,
+                "pid": getattr(self.server, "pid", os.getpid()),
+                "instance_id": getattr(self.server, "instance_id", ""),
+                "root_dir": str(getattr(self.server, "root_dir", ROOT.resolve())),
+                "data_dir": str(getattr(self.server, "data_dir", DATA_DIR.resolve())),
+                "db_path": str(getattr(self.server, "db_path", db.DB_PATH.resolve())),
+            })
             return
         if method == "GET" and path == "/api/system":
             import importlib.util
-            from app import __version__
-            from app.config import DATA_DIR, PROFILE_DIR
-            cookies_candidates = [PROFILE_DIR / "Default" / "Cookies", PROFILE_DIR / "Cookies"]
-            cookies_path = next((p for p in cookies_candidates if p.exists()), None)
+            cookies_path = platform_utils.find_chrome_cookies(PROFILE_DIR)
+            browser_info = platform_utils.detect_browser()
             profile_updated = ""
             if cookies_path is not None:
                 try:
@@ -373,6 +382,8 @@ class RadarHandler(BaseHTTPRequestHandler):
                 "python": platform.python_version(),
                 "platform": platform.system(),
                 "playwright_installed": importlib.util.find_spec("playwright") is not None,
+                "browser_found": bool(browser_info.get("found")),
+                "browser_name": browser_info.get("browser_name") or "",
                 "chrome_profile_exists": PROFILE_DIR.exists(),
                 "chrome_cookies_exists": cookies_path is not None,
                 "chrome_profile_updated_at": profile_updated,
@@ -797,7 +808,11 @@ class RadarHandler(BaseHTTPRequestHandler):
         if not candidate.is_file():
             self._error("页面不存在", HTTPStatus.NOT_FOUND)
             return
-        content_type = mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"
+        content_type = (
+            STATIC_MIME_TYPES.get(candidate.suffix.lower())
+            or mimetypes.guess_type(str(candidate))[0]
+            or "application/octet-stream"
+        )
         if content_type.startswith("text/") or content_type in ("application/javascript", "application/json"):
             content_type += "; charset=utf-8"
         self._send(200, candidate.read_bytes(), content_type, {"Cache-Control": "no-store"})
@@ -822,30 +837,51 @@ class RadarHandler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
+    platform_utils.ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="单招线索雷达本地服务")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认仅本机）")
     parser.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
+    parser.add_argument(
+        "--seed-demo",
+        action="store_true",
+        help="空库首次启动时自动写入演示数据（默认不写入，保持空库）",
+    )
     args = parser.parse_args()
+    auto_seed_env = os.environ.get("RADAR_AUTO_SEED_DEMO", "").strip().lower() in ("1", "true", "yes")
+    should_auto_seed = bool(args.seed_demo or auto_seed_env)
     db.init_db()
     with db.session() as conn:
         interrupted = service.recover_interrupted_tasks(conn)
         total_now = conn.execute("SELECT COUNT(*) AS c FROM leads").fetchone()["c"]
         seeded_flag = conn.execute("SELECT value FROM settings WHERE key = 'seeded_demo_once'").fetchone()
-        if total_now == 0 and seeded_flag is None:
+        if should_auto_seed and total_now == 0 and seeded_flag is None:
             seed_demo(conn)
             conn.execute(
                 "INSERT OR REPLACE INTO settings(key, value) VALUES ('seeded_demo_once', 'true')"
             )
         refreshed = service.refresh_unclassified(conn)
         overview = service.overview(conn)
+    instance_id = uuid.uuid4().hex
     try:
-        server = RadarServer((args.host, args.port))
+        server = RadarServer((args.host, args.port), instance_id=instance_id)
     except OSError as exc:
-        print(f"启动失败：端口 {args.port} 无法监听（{exc}）。可换端口：--port 8766", file=sys.stderr)
+        print(f"启动失败：端口 {args.port} 无法监听（{exc}）。可换端口：--port 8766", file=sys.stderr, flush=True)
         return 1
     actual_port = server.server_address[1]
+    platform_utils.clear_stop_flag(SHUTDOWN_FLAG_FILE)
+    platform_utils.write_pid_file(
+        PID_FILE,
+        args.host,
+        actual_port,
+        app_name=APP_NAME,
+        instance_id=instance_id,
+        root_dir=ROOT,
+        data_dir=DATA_DIR,
+        db_path=db.DB_PATH,
+        python_exe=sys.executable,
+    )
     print("", flush=True)
-    print("  单招线索雷达 · 本地服务已启动", flush=True)
+    print(f"  单招线索雷达 v{__version__} · 本地服务已启动", flush=True)
     print(f"  控制台  http://127.0.0.1:{actual_port}", flush=True)
     print(f"  数据库  {db.DB_PATH}", flush=True)
     print(f"  当前线索：{overview['kpis']['total']} 条（真实 {overview['kpis']['real']} / 演示 {overview['kpis']['demo']}）", flush=True)
@@ -856,16 +892,36 @@ def main() -> int:
     print("  按 Ctrl+C 停止服务", flush=True)
     print("", flush=True)
 
-    def _shutdown(signum, frame):  # type: ignore[no-untyped-def]
+    stop_watcher = threading.Event()
+    shutdown_started = threading.Event()
+
+    def _trigger_graceful_shutdown() -> None:
+        if shutdown_started.is_set():
+            return
+        shutdown_started.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
-    signal.signal(signal.SIGTERM, _shutdown)
-    signal.signal(signal.SIGINT, _shutdown)
+    def _shutdown(signum, frame):  # type: ignore[no-untyped-def]
+        _trigger_graceful_shutdown()
+
+    def _watch_shutdown_flag() -> None:
+        while not stop_watcher.is_set():
+            if platform_utils.matches_server_shutdown_flag(SHUTDOWN_FLAG_FILE, os.getpid(), instance_id):
+                _trigger_graceful_shutdown()
+                return
+            stop_watcher.wait(0.2)
+
+    threading.Thread(target=_watch_shutdown_flag, daemon=True).start()
+    platform_utils.register_stop_signals(_shutdown)
     try:
         server.serve_forever(poll_interval=0.5)
     finally:
+        stop_watcher.set()
         server.task_manager.shutdown()
         server.server_close()
+        db.checkpoint_wal(db.DB_PATH)
+        platform_utils.clear_stop_flag(SHUTDOWN_FLAG_FILE)
+        platform_utils.remove_pid_file(PID_FILE, expected_pid=os.getpid(), expected_instance_id=instance_id)
     return 0
 
 

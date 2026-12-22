@@ -19,9 +19,11 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app import db, service, stopflag  # noqa: E402
+from app import db, platform_utils, service, stopflag  # noqa: E402
 from app.config import LOG_DIR, PROFILE_DIR  # noqa: E402
 from app.scoring import CITY_TO_PROVINCE, PROVINCES  # noqa: E402
+
+platform_utils.ensure_utf8_stdio()
 
 
 SEARCH_URL = "https://www.douyin.com/search/{keyword}?type=video"
@@ -323,14 +325,14 @@ class DouyinCollector:
             from playwright.sync_api import sync_playwright  # type: ignore
         except ModuleNotFoundError as exc:
             raise PlaywrightUnavailable(
-                "未安装 Playwright。请在项目目录执行 ./start.sh install-collector"
+                f"未安装 Playwright。{platform_utils.install_hint_text()}"
             ) from exc
         PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        launch_target = platform_utils.browser_launch_kwargs()
         playwright = sync_playwright().start()
         try:
             context = playwright.chromium.launch_persistent_context(
                 str(PROFILE_DIR),
-                channel="chrome",
                 headless=False,
                 ignore_default_args=["--enable-automation"],
                 locale="zh-CN",
@@ -341,9 +343,15 @@ class DouyinCollector:
                     "--disable-notifications",
                     "--disable-popup-blocking",
                 ],
+                **launch_target,
             )
-        except Exception:
+        except Exception as exc:
             playwright.stop()
+            detail = str(exc)
+            if "Executable doesn't exist" in detail or "cannot find" in detail.lower() or "not found" in detail.lower():
+                raise PlaywrightUnavailable(
+                    f"未找到本机 Google Chrome 或 Microsoft Edge 浏览器，请先安装 Chrome（或通过环境变量 RADAR_CHROME_PATH 指定浏览器路径）。原始错误：{detail[:220]}"
+                ) from exc
             raise
         context.set_default_timeout(12000)
         context.add_init_script(STEALTH_INIT_SCRIPT)
@@ -1219,9 +1227,10 @@ def _handle_signal(signum, frame):  # type: ignore[no-untyped-def]
 
 
 def run_task(task_id: int, log_path: Optional[Path] = None) -> int:
+    platform_utils.ensure_utf8_stdio()
     db.init_db()
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
+    platform_utils.register_stop_signals(_handle_signal)
+    stopflag.bind_stop_file(platform_utils.stop_flag_path(LOG_DIR, task_id))
     with db.session() as conn:
         task = service.get_task(conn, task_id)
         settings = db.get_settings(conn)
@@ -1321,21 +1330,31 @@ def run_task(task_id: int, log_path: Optional[Path] = None) -> int:
 
 
 def login_helper(wait_close: bool = False) -> int:
-    """打开持久化 Chrome 窗口，供用户手动登录抖音并完成验证。"""
+    """打开持久化 Chrome/Edge 窗口，供用户手动登录抖音并完成验证。"""
+    platform_utils.ensure_utf8_stdio()
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
     except ModuleNotFoundError:
-        print("未安装 Playwright。请先执行：./start.sh install-collector")
+        print(f"未安装 Playwright。{platform_utils.install_hint_text()}", flush=True)
         return 1
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    launch_target = platform_utils.browser_launch_kwargs()
     print("正在打开抖音登录窗口…", flush=True)
     with sync_playwright() as playwright:
-        context = playwright.chromium.launch_persistent_context(
-            str(PROFILE_DIR), channel="chrome", headless=False, locale="zh-CN",
-            timezone_id="Asia/Shanghai", viewport={"width": 1440, "height": 940},
-            ignore_default_args=["--enable-automation"],
-            args=["--disable-notifications"],
-        )
+        try:
+            context = playwright.chromium.launch_persistent_context(
+                str(PROFILE_DIR), headless=False, locale="zh-CN",
+                timezone_id="Asia/Shanghai", viewport={"width": 1440, "height": 940},
+                ignore_default_args=["--enable-automation"],
+                args=["--disable-notifications"],
+                **launch_target,
+            )
+        except Exception as exc:
+            print(
+                f"无法启动浏览器（请确认已安装 Google Chrome 或 Microsoft Edge，且没有其他登录/采集窗口占用配置目录）：{exc}",
+                flush=True,
+            )
+            return 1
         context.add_init_script(STEALTH_INIT_SCRIPT)
         page = context.pages[0] if context.pages else context.new_page()
         try:
@@ -1367,6 +1386,7 @@ def login_helper(wait_close: bool = False) -> int:
 
 
 def main() -> int:
+    platform_utils.ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="抖音公开搜索/评论采集器（单招线索雷达）")
     parser.add_argument("--task-id", type=int, help="执行后台任务 ID")
     parser.add_argument("--login", action="store_true", help="打开浏览器完成抖音登录")
