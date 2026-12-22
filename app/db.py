@@ -101,7 +101,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at TEXT NOT NULL,
     started_at TEXT,
     finished_at TEXT,
-    error TEXT
+    error TEXT,
+    failure_reason TEXT NOT NULL DEFAULT '',
+    failed_items_json TEXT NOT NULL DEFAULT '[]',
+    parent_task_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS leads (
@@ -114,6 +117,9 @@ CREATE TABLE IF NOT EXISTS leads (
     avatar_url TEXT NOT NULL DEFAULT '',
     profile_url TEXT NOT NULL DEFAULT '',
     region TEXT NOT NULL DEFAULT '',
+    ip_location TEXT NOT NULL DEFAULT '',
+    mentioned_region TEXT NOT NULL DEFAULT '',
+    college_region TEXT NOT NULL DEFAULT '',
     source_keyword TEXT NOT NULL DEFAULT '',
     score INTEGER NOT NULL DEFAULT 0,
     grade TEXT NOT NULL DEFAULT 'C',
@@ -135,6 +141,10 @@ CREATE TABLE IF NOT EXISTS leads (
     note TEXT NOT NULL DEFAULT '',
     first_seen TEXT NOT NULL,
     last_seen TEXT NOT NULL,
+    last_collected_at TEXT NOT NULL DEFAULT '',
+    last_active_at TEXT NOT NULL DEFAULT '',
+    deleted_at TEXT NOT NULL DEFAULT '',
+    deleted_reason TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(platform, data_mode, unique_key)
@@ -143,8 +153,14 @@ CREATE TABLE IF NOT EXISTS leads (
 CREATE TABLE IF NOT EXISTS follow_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    action_type TEXT NOT NULL DEFAULT 'update',
     status_from TEXT NOT NULL DEFAULT '',
     status_to TEXT NOT NULL DEFAULT '',
+    note_from TEXT NOT NULL DEFAULT '',
+    note_to TEXT NOT NULL DEFAULT '',
+    next_follow_from TEXT NOT NULL DEFAULT '',
+    next_follow_to TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'single',
     content TEXT NOT NULL DEFAULT '',
     next_follow_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
@@ -155,6 +171,7 @@ CREATE TABLE IF NOT EXISTS evidences (
     lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
     task_id INTEGER,
     platform TEXT NOT NULL DEFAULT 'douyin',
+    platform_comment_id TEXT NOT NULL DEFAULT '',
     video_id TEXT NOT NULL DEFAULT '',
     video_url TEXT NOT NULL DEFAULT '',
     video_title TEXT NOT NULL DEFAULT '',
@@ -162,6 +179,7 @@ CREATE TABLE IF NOT EXISTS evidences (
     text TEXT NOT NULL,
     author_region TEXT NOT NULL DEFAULT '',
     like_count INTEGER NOT NULL DEFAULT 0,
+    comment_published_at TEXT NOT NULL DEFAULT '',
     captured_at TEXT NOT NULL,
     fingerprint TEXT NOT NULL UNIQUE,
     raw_json TEXT NOT NULL DEFAULT '{}'
@@ -181,12 +199,18 @@ CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
 """
 
 
+def _ensure_columns(conn: sqlite3.Connection, table: str, columns: List[tuple[str, str]]) -> None:
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    for column_name, column_ddl in columns:
+        if column_name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column_ddl}")
+
+
 def init_db() -> None:
     with session() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
-        existing_columns = {row["name"] for row in conn.execute("PRAGMA table_info(leads)")}
-        for column_name, column_ddl in (
+        _ensure_columns(conn, "leads", [
             ("persona", "persona TEXT NOT NULL DEFAULT ''"),
             ("need_type", "need_type TEXT NOT NULL DEFAULT ''"),
             ("year_tag", "year_tag TEXT NOT NULL DEFAULT ''"),
@@ -197,22 +221,77 @@ def init_db() -> None:
             ("next_follow_at", "next_follow_at TEXT NOT NULL DEFAULT ''"),
             ("summary_text", "summary_text TEXT NOT NULL DEFAULT ''"),
             ("summary_video_url", "summary_video_url TEXT NOT NULL DEFAULT ''"),
-        ):
-            if column_name not in existing_columns:
-                conn.execute(f"ALTER TABLE leads ADD COLUMN {column_ddl}")
+            ("ip_location", "ip_location TEXT NOT NULL DEFAULT ''"),
+            ("mentioned_region", "mentioned_region TEXT NOT NULL DEFAULT ''"),
+            ("college_region", "college_region TEXT NOT NULL DEFAULT ''"),
+            ("last_collected_at", "last_collected_at TEXT NOT NULL DEFAULT ''"),
+            ("last_active_at", "last_active_at TEXT NOT NULL DEFAULT ''"),
+            ("deleted_at", "deleted_at TEXT NOT NULL DEFAULT ''"),
+            ("deleted_reason", "deleted_reason TEXT NOT NULL DEFAULT ''"),
+        ])
+        _ensure_columns(conn, "evidences", [
+            ("platform_comment_id", "platform_comment_id TEXT NOT NULL DEFAULT ''"),
+            ("comment_published_at", "comment_published_at TEXT NOT NULL DEFAULT ''"),
+        ])
+        _ensure_columns(conn, "follow_logs", [
+            ("action_type", "action_type TEXT NOT NULL DEFAULT 'update'"),
+            ("note_from", "note_from TEXT NOT NULL DEFAULT ''"),
+            ("note_to", "note_to TEXT NOT NULL DEFAULT ''"),
+            ("next_follow_from", "next_follow_from TEXT NOT NULL DEFAULT ''"),
+            ("next_follow_to", "next_follow_to TEXT NOT NULL DEFAULT ''"),
+            ("source", "source TEXT NOT NULL DEFAULT 'single'"),
+        ])
+        _ensure_columns(conn, "tasks", [
+            ("failure_reason", "failure_reason TEXT NOT NULL DEFAULT ''"),
+            ("failed_items_json", "failed_items_json TEXT NOT NULL DEFAULT '[]'"),
+            ("parent_task_id", "parent_task_id INTEGER"),
+        ])
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_persona ON leads(persona)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_need ON leads(need_type)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_year ON leads(year_tag)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_noise ON leads(is_noise)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_next_follow ON leads(next_follow_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_ip_location ON leads(ip_location)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_deleted ON leads(deleted_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_last_active ON leads(last_active_at DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_evidences_keyword ON evidences(keyword)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_evidences_video ON evidences(video_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_evidences_lead_time ON evidences(lead_id, captured_at DESC)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_evidences_platform_cid "
+            "ON evidences(platform, platform_comment_id)"
+        )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_follow_logs_lead ON follow_logs(lead_id, created_at DESC)")
-        # 一次性/幂等修复历史 platform_user_id 丢失缺陷
+        # 幂等回填历史字段（非破坏性）
         conn.execute(
             "UPDATE leads SET platform_user_id = unique_key "
-            "WHERE platform_user_id = '' AND unique_key NOT LIKE 'name:%'"
+            "WHERE platform_user_id = '' "
+            "AND unique_key NOT LIKE 'name:%' "
+            "AND unique_key NOT LIKE 'anon:%' "
+            "AND unique_key NOT LIKE 'url:%'"
+        )
+        conn.execute("UPDATE leads SET last_collected_at = last_seen WHERE last_collected_at = ''")
+        # 真实活跃时间严格来源于评论真实发布时间（comment_published_at），禁止用采集时间冒充
+        conn.execute(
+            "UPDATE leads SET last_active_at = COALESCE(("
+            "SELECT MAX(e.comment_published_at) FROM evidences e "
+            "WHERE e.lead_id = leads.id AND e.comment_published_at != ''"
+            "), '') "
+            "WHERE last_active_at != COALESCE(("
+            "SELECT MAX(e.comment_published_at) FROM evidences e "
+            "WHERE e.lead_id = leads.id AND e.comment_published_at != ''"
+            "), '')"
+        )
+        conn.execute(
+            "UPDATE leads SET ip_location = COALESCE(("
+            "SELECT e.author_region FROM evidences e "
+            "WHERE e.lead_id = leads.id AND e.author_region != '' "
+            "ORDER BY e.captured_at DESC, e.id DESC LIMIT 1"
+            "), '') WHERE ip_location = ''"
+        )
+        conn.execute(
+            "UPDATE tasks SET failure_reason = COALESCE(error, '') "
+            "WHERE failure_reason = '' AND COALESCE(error, '') != ''"
         )
         if conn.execute("SELECT 1 FROM settings WHERE key = 'schema_ready'").fetchone() is None:
             defaults = default_settings()
@@ -231,7 +310,7 @@ def init_db() -> None:
                 "INSERT OR REPLACE INTO settings(key, value) VALUES ('schema_ready', 'true')"
             )
             conn.execute(
-                "INSERT OR REPLACE INTO settings(key, value) VALUES ('scoring_version', '2')"
+                "INSERT OR REPLACE INTO settings(key, value) VALUES ('scoring_version', '3')"
             )
 
 

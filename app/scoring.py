@@ -4,7 +4,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 
-CURRENT_SCORING_VERSION = 2
+CURRENT_SCORING_VERSION = 3
 
 PROVINCES = [
     "湖南", "广东", "广西", "湖北", "江西", "福建", "浙江", "江苏", "安徽", "河南",
@@ -97,6 +97,7 @@ HUNAN_COLLEGES: List[str] = sorted(
     reverse=True,
 )
 
+HUNAN_COLLEGES_SET = set(HUNAN_COLLEGES)
 HUNAN_COLLEGES_RE = re.compile("|".join(re.escape(name) for name in HUNAN_COLLEGES))
 GENERIC_COLLEGE_RE = re.compile(
     r"([\u4e00-\u9fff]{2,12})(?:职业技术学院|职业技术大学|职业学院|职业大学|技师学院|高等专科学校)"
@@ -279,31 +280,70 @@ def is_noise_comment(text: str) -> bool:
     return False
 
 
-def detect_region(text: str, author_region: str, target_province: str = "湖南") -> Tuple[str, str, int]:
-    """返回 (展示地域, 匹配来源, 地域加分)。"""
-    text = text or ""
-    author_region = (author_region or "").replace("IP属地：", "").replace("IP属地:", "").strip()
-    for province in PROVINCES:
-        if province in text:
-            if province == target_province:
-                bonus = 8
-                for city in HUNAN_CITIES:
-                    if city in text:
-                        return f"{province}·{city}", "text", min(bonus + 4, 12)
-                return province, "text", bonus
-            return province, "text", 0
+def normalize_ip_location(author_region: str) -> str:
+    """规范化抖音真实 IP 属地，不读取评论正文，避免地域混用。"""
+    cleaned = (
+        str(author_region or "")
+        .replace("IP属地：", "")
+        .replace("IP属地:", "")
+        .replace("IP：", "")
+        .replace("IP:", "")
+        .strip()
+    )
+    if not cleaned:
+        return ""
     for city, province in CITY_TO_PROVINCE.items():
-        if city in text:
-            display = f"{province}·{city}"
-            return display, "text", 12 if province == target_province else 0
-    if author_region:
+        if city in cleaned:
+            return f"{province}·{city}"
+    for province in PROVINCES:
+        if province in cleaned:
+            return province
+    return cleaned[:20]
+
+
+def detect_mentioned_region(text: str, target_province: str = "湖南") -> str:
+    """仅从评论正文中提取用户提及的省市地域。"""
+    source = text or ""
+    for province in PROVINCES:
+        if province in source:
+            if province == target_province:
+                for city in HUNAN_CITIES:
+                    if city in source:
+                        return f"{province}·{city}"
+            return province
+    for city, province in CITY_TO_PROVINCE.items():
+        if city in source:
+            return f"{province}·{city}"
+    return ""
+
+
+def detect_college_region(colleges: List[str], target_province: str = "湖南") -> str:
+    """根据评论中提及的意向院校推断院校所在省份。"""
+    for college in colleges:
+        if college in HUNAN_COLLEGES_SET:
+            return "湖南"
         for city, province in CITY_TO_PROVINCE.items():
-            if city in author_region:
-                return f"{province}·{city}", "author_region", 6 if province == target_province else 0
+            if city in college:
+                return province
         for province in PROVINCES:
-            if province in author_region:
-                return province, "author_region", 6 if province == target_province else 0
-        return author_region[:20], "author_region", 0
+            if province in college:
+                return province
+    return ""
+
+
+def detect_region(text: str, author_region: str, target_province: str = "湖南") -> Tuple[str, str, int]:
+    """返回 (展示地域, 匹配来源, 地域加分)。仅用于评分与兼容调用；落库过滤必须使用真实 ip_location。"""
+    text = text or ""
+    author_region = normalize_ip_location(author_region)
+    mentioned = detect_mentioned_region(text, target_province)
+    if mentioned:
+        if mentioned.startswith(target_province):
+            bonus = 12 if "·" in mentioned else 8
+            return mentioned, "text", bonus
+        return mentioned, "text", 0
+    if author_region:
+        bonus = 6 if region_matches_province(author_region, target_province) else 0
+        return author_region, "author_region", bonus
     return "", "", 0
 
 
@@ -528,9 +568,16 @@ def score_lead(
         score += 2
         signals.append({"label": "直接提问", "points": 2, "kind": "positive"})
 
-    author_regions = [str(item.get("author_region") or "") for item in evidences if item.get("author_region")]
-    region, region_source, region_bonus = detect_region(
-        compact, author_regions[0] if author_regions else "", target_province
+    author_regions = [
+        normalize_ip_location(str(item.get("author_region") or ""))
+        for item in evidences
+        if normalize_ip_location(str(item.get("author_region") or ""))
+    ]
+    ip_location = author_regions[-1] if author_regions else ""
+    mentioned_region = detect_mentioned_region(compact, target_province)
+    college_region = detect_college_region(mentioned_colleges, target_province)
+    _region, region_source, region_bonus = detect_region(
+        compact, ip_location, target_province
     )
     if region_bonus:
         label = f"地域匹配（{target_province}）" if region_source == "text" else f"属地匹配（{target_province}）"
@@ -623,7 +670,10 @@ def score_lead(
         "grade": grade,
         "signals": signals,
         "contacts": contacts,
-        "region": region,
+        "region": ip_location,
+        "ip_location": ip_location,
+        "mentioned_region": mentioned_region,
+        "college_region": college_region,
         "is_noise": lead_is_noise,
         "mentioned_colleges": mentioned_colleges,
         **classification,

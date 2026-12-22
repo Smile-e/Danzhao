@@ -222,15 +222,42 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(deleted["deleted_leads"], 40)
             self.assertEqual(service.list_leads(conn)["total"], 0)
 
-    def test_missing_author_id_merges_by_nickname_and_region(self) -> None:
+    def test_stage1_dedup_prefers_stable_id_and_avoids_same_name_merge(self) -> None:
         with db.session() as conn:
             service.save_settings(conn, {"only_target_province": False})
-            service.ingest_records(conn, [
-                {"text": "想了解湖南单招", "nickname": "没有ID", "author_region": "湖南"},
-                {"text": "什么时候报名", "nickname": "没有ID", "author_region": "湖南"},
-                {"text": "什么时候报名", "nickname": "没有ID", "author_region": "广东"},
+            # 缺失 author_id 与 profile_url 时，同名用户不同评论不误合并；完全重复的评论仍去重
+            res1 = service.ingest_records(conn, [
+                {"text": "想了解湖南单招", "nickname": "没有ID", "author_region": "湖南", "video_id": "v1"},
+                {"text": "什么时候报名", "nickname": "没有ID", "author_region": "湖南", "video_id": "v2"},
+                {"text": "什么时候报名", "nickname": "没有ID", "author_region": "湖南", "video_id": "v2"},
             ])
+            self.assertEqual(res1["new_leads"], 2)
+            self.assertEqual(res1["skipped"], 1)
             self.assertEqual(service.list_leads(conn)["total"], 2)
+
+            # 存在稳定 sec_uid 时，即便昵称变更也精准合并，并保存评论 ID 与发布时间，区分三个时间戳
+            res2 = service.ingest_records(conn, [
+                {
+                    "text": "27单招求考纲", "nickname": "原昵称", "sec_uid": "MS4w_stable_1",
+                    "author_region": "湖南", "video_id": "v10", "cid": "cid_9001",
+                    "create_time": 1766000000, "captured_at": "2026-12-20T08:00:00+00:00",
+                },
+                {
+                    "text": "请问长沙民政多少分", "nickname": "改名后昵称", "sec_uid": "MS4w_stable_1",
+                    "author_region": "湖南", "video_id": "v11", "cid": "cid_9002",
+                    "create_time": 1766100000, "captured_at": "2026-12-21T09:00:00+00:00",
+                },
+            ])
+            self.assertEqual(res2["new_leads"], 1)
+            self.assertEqual(res2["updated_leads"], 1)
+            stable = [i for i in service.list_leads(conn)["items"] if i["platform_user_id"] == "MS4w_stable_1"][0]
+            self.assertEqual(stable["first_seen"], "2026-12-20T08:00:00+00:00")
+            self.assertEqual(stable["last_collected_at"], "2026-12-21T09:00:00+00:00")
+            self.assertNotEqual(stable["last_active_at"], stable["last_collected_at"])
+            detail = service.get_lead(conn, stable["id"])
+            cids = {e["platform_comment_id"] for e in detail["evidences"]}
+            self.assertEqual(cids, {"cid_9001", "cid_9002"})
+            self.assertTrue(all(e["comment_published_at"] for e in detail["evidences"]))
 
     def test_region_matching_requires_target_province(self) -> None:
         self.assertTrue(region_matches_province("湖南", "湖南"))
@@ -366,9 +393,9 @@ class CoreTests(unittest.TestCase):
         with db.session() as conn:
             old_ts = "2020-01-01T00:00:00+00:00"
             service.ingest_records(conn, [
-                {"text": "666", "nickname": "过期水评", "author_id": "exp_c1", "author_region": "湖南", "captured_at": old_ts},
-                {"text": "666", "nickname": "过期有备注", "author_id": "exp_c2", "author_region": "湖南", "captured_at": old_ts},
-                {"text": "27单招求考纲，湖南有哪些公办学校", "nickname": "过期A类", "author_id": "exp_a1", "author_region": "湖南", "captured_at": old_ts},
+                {"text": "666", "nickname": "过期水评", "author_id": "exp_c1", "author_region": "湖南", "comment_published_at": old_ts, "captured_at": old_ts},
+                {"text": "666", "nickname": "过期有备注", "author_id": "exp_c2", "author_region": "湖南", "comment_published_at": old_ts, "captured_at": old_ts},
+                {"text": "27单招求考纲，湖南有哪些公办学校", "nickname": "过期A类", "author_id": "exp_a1", "author_region": "湖南", "comment_published_at": old_ts, "captured_at": old_ts},
                 {"text": "666", "nickname": "近期水评", "author_id": "new_c1", "author_region": "湖南"},
             ])
             leads = {item["nickname"]: item for item in service.list_leads(conn)["items"]}
@@ -460,6 +487,516 @@ class CoreTests(unittest.TestCase):
             detail = service.get_lead(conn, listing[0]["id"])
             self.assertEqual(len(detail["scripts"]), 2)
             self.assertIn("湖南石油化工职业技术学院", detail["scripts"][0]["text"])
+
+    def test_stage1_region_separation_and_consistent_hunan_filtering(self) -> None:
+        with db.session() as conn:
+            service.save_settings(conn, {"only_target_province": False})
+            service.ingest_records(conn, [
+                {
+                    "text": "我想报27届湖南单招，长沙民政职业技术学院怎么样？",
+                    "nickname": "广东IP提湖南", "author_id": "reg_gd_1", "author_region": "广东", "keyword": "湖南单招",
+                },
+                {
+                    "text": "湖北单招好考吗，三一职院怎么样？",
+                    "nickname": "湖南IP提湖北", "author_id": "reg_hn_1", "author_region": "IP属地：湖南", "keyword": "湖南单招",
+                },
+            ])
+            all_leads = {i["nickname"]: i for i in service.list_leads(conn)["items"]}
+            self.assertEqual(all_leads["广东IP提湖南"]["ip_location"], "广东")
+            self.assertEqual(all_leads["广东IP提湖南"]["mentioned_region"], "湖南·长沙")
+            self.assertEqual(all_leads["广东IP提湖南"]["college_region"], "湖南")
+            self.assertEqual(all_leads["湖南IP提湖北"]["ip_location"], "湖南")
+            self.assertEqual(all_leads["湖南IP提湖北"]["mentioned_region"], "湖北")
+            self.assertEqual(all_leads["湖南IP提湖北"]["college_region"], "湖南")
+
+            # 开启仅保留湖南 IP：必须严格按真实 ip_location 过滤，列表、统计、关键词与导出完全一致
+            service.save_settings(conn, {"only_target_province": True})
+            listing = service.list_leads(conn)
+            ov = service.overview(conn)
+            csv_rows = list(csv.reader(io.StringIO(service.export_leads_csv(conn).lstrip("\ufeff"))))
+            kw = {k["keyword"]: k for k in service.list_keywords(conn)}["湖南单招"]
+
+            self.assertEqual(listing["total"], 1)
+            self.assertEqual(listing["items"][0]["nickname"], "湖南IP提湖北")
+            self.assertEqual(ov["kpis"]["total"], 1)
+            self.assertEqual(ov["kpis"]["excluded_region"], 1)
+            self.assertEqual(len(csv_rows) - 1, 1)
+            self.assertIn("湖南IP提湖北", csv_rows[1])
+            self.assertEqual(kw["evidence_count"], 1)
+
+    def test_stage1_cleanup_protection_recycle_bin_and_restore(self) -> None:
+        with db.session() as conn:
+            old_ts = "2020-01-01T00:00:00+00:00"
+            service.ingest_records(conn, [
+                {"text": "666", "nickname": "可清理水评", "author_id": "cl_ok", "author_region": "湖南", "comment_published_at": old_ts, "captured_at": old_ts},
+                {"text": "666", "nickname": "有跟进历史", "author_id": "cl_log", "author_region": "湖南", "comment_published_at": old_ts, "captured_at": old_ts},
+                {"text": "666", "nickname": "有未来回访", "author_id": "cl_next", "author_region": "湖南", "comment_published_at": old_ts, "captured_at": old_ts},
+                {"text": "666", "nickname": "有人工备注", "author_id": "cl_note", "author_region": "湖南", "comment_published_at": old_ts, "captured_at": old_ts},
+                {"text": "666", "nickname": "有手补联系", "author_id": "cl_mc", "author_region": "湖南", "comment_published_at": old_ts, "captured_at": old_ts},
+            ])
+            leads = {i["nickname"]: i for i in service.list_leads(conn)["items"]}
+            # 1) 有跟进历史（即便后来状态改回 new）
+            service.update_lead(conn, leads["有跟进历史"]["id"], {"status": "contacted"})
+            service.update_lead(conn, leads["有跟进历史"]["id"], {"status": "new"})
+            # 2) 有未来回访计划
+            service.update_lead(conn, leads["有未来回访"]["id"], {"next_follow_at": "2028-03-01"})
+            # 3) 有备注
+            service.update_lead(conn, leads["有人工备注"]["id"], {"note": "重要观察"})
+            # 4) 有手补联系方式
+            service.update_lead(conn, leads["有手补联系"]["id"], {"manual_contact": {"wechat": "wx_protect_1"}})
+
+            preview = service.cleanup_expired_leads(conn, dry_run=True)
+            self.assertEqual(preview["count"], 1)
+            self.assertEqual(preview["protected_count"], 4)
+            self.assertEqual(preview["sample"][0]["nickname"], "可清理水评")
+
+            # 执行清理：移入回收站而非物理删除
+            cleaned = service.cleanup_expired_leads(conn, dry_run=False)
+            self.assertEqual(cleaned["moved_to_trash"], 1)
+            self.assertEqual(service.list_leads(conn)["total"], 4)
+            self.assertEqual(service.list_leads(conn, deleted=True)["total"], 1)
+            self.assertEqual(service.overview(conn)["kpis"]["trash_count"], 1)
+
+            # 恢复回收站线索
+            trashed_id = leads["可清理水评"]["id"]
+            restored = service.restore_leads(conn, [trashed_id])
+            self.assertEqual(restored["affected"], 1)
+            self.assertEqual(service.list_leads(conn)["total"], 5)
+            self.assertEqual(service.list_leads(conn, deleted=True)["total"], 0)
+
+            # 未移入回收站的活跃线索禁止 purge
+            self.assertEqual(service.purge_leads(conn, [trashed_id])["affected"], 0)
+            service.trash_leads(conn, [trashed_id])
+            self.assertEqual(service.purge_leads(conn, [trashed_id])["affected"], 1)
+
+    def test_stage1_complete_follow_logs_single_and_batch(self) -> None:
+        with db.session() as conn:
+            service.ingest_records(conn, [
+                {"text": "27单招求考纲", "nickname": "日志甲", "author_id": "log_u1", "author_region": "湖南"},
+                {"text": "27单招求考纲", "nickname": "日志乙", "author_id": "log_u2", "author_region": "湖南"},
+            ])
+            leads = {i["nickname"]: i for i in service.list_leads(conn)["items"]}
+            id1, id2 = leads["日志甲"]["id"], leads["日志乙"]["id"]
+
+            # 单条：状态变更、备注新增与清空、回访时间设置与清除全部记日志
+            service.update_lead(conn, id1, {"status": "contacted"})
+            service.update_lead(conn, id1, {"note": "已发院校表"})
+            service.update_lead(conn, id1, {"note": ""})
+            service.update_lead(conn, id1, {"next_follow_at": "2027-02-01"})
+            service.update_lead(conn, id1, {"next_follow_at": ""})
+
+            detail1 = service.get_lead(conn, id1)
+            action_types = [entry["action_type"] for entry in detail1["follow_logs"]]
+            self.assertEqual(len(action_types), 5)
+            self.assertIn("status_change", action_types)
+            self.assertEqual(action_types.count("note_change"), 2)
+            self.assertEqual(action_types.count("next_follow_change"), 2)
+
+            # 批量状态修改也写入完整跟进日志
+            bulk_res = service.bulk_leads(conn, [id1, id2], "status", "following")
+            self.assertEqual(bulk_res["affected"], 2)
+            detail2 = service.get_lead(conn, id2)
+            self.assertEqual(len(detail2["follow_logs"]), 1)
+            self.assertEqual(detail2["follow_logs"][0]["action_type"], "batch_status")
+            self.assertEqual(detail2["follow_logs"][0]["source"], "batch")
+            self.assertEqual(detail2["follow_logs"][0]["status_from"], "new")
+            self.assertEqual(detail2["follow_logs"][0]["status_to"], "following")
+
+    def test_stage1_task_outcome_evaluation_and_retry_failed(self) -> None:
+        self.assertEqual(
+            service.evaluate_task_outcome({"search_hits": 0, "scanned_videos": 0, "comments_seen": 0, "errors": 0}, [])[0],
+            "no_results",
+        )
+        self.assertEqual(
+            service.evaluate_task_outcome({"search_hits": 4, "scanned_videos": 2, "comments_seen": 9, "filtered_region": 9, "new_leads": 0, "updated_leads": 0, "new_evidence": 0}, [])[0],
+            "all_filtered",
+        )
+        self.assertEqual(
+            service.evaluate_task_outcome({"search_hits": 5, "scanned_videos": 3, "new_leads": 2, "errors": 1}, [{"type": "keyword", "keyword": "长沙单招", "reason": "超时"}])[0],
+            "partial_success",
+        )
+        self.assertEqual(
+            service.evaluate_task_outcome({"search_hits": 0, "scanned_videos": 0, "errors": 1}, [{"type": "keyword", "keyword": "湖南单招", "reason": "解析失败"}])[0],
+            "failed",
+        )
+        self.assertEqual(
+            service.evaluate_task_outcome({}, [], login_expired=True)[0],
+            "login_expired",
+        )
+        self.assertEqual(
+            service.evaluate_task_outcome({}, [], verification_reason="验证码超时")[0],
+            "waiting_verification",
+        )
+        self.assertEqual(
+            service.evaluate_task_outcome({"search_hits": 3, "scanned_videos": 3, "comments_seen": 20, "new_leads": 5}, [])[0],
+            "completed",
+        )
+
+        with db.session() as conn:
+            t = service.create_task(conn, {"mode": "real", "keywords": ["湖南单招", "长沙单招", "株洲单招"]})
+            service.update_task(
+                conn, t["id"], status="partial_success", finished=True,
+                failure_reason="部分关键词失败",
+                failed_items=[{"type": "keyword", "keyword": "长沙单招", "reason": "搜索页未解析到视频"}],
+            )
+            retry = service.create_retry_task(conn, t["id"])
+            self.assertEqual(retry["parent_task_id"], t["id"])
+            self.assertEqual(retry["keywords"], ["长沙单招"])
+            self.assertEqual(retry["config"]["skip_recent_hours"], 0)
+
+    def test_stage1_legacy_db_non_destructive_migration(self) -> None:
+        with db.session() as conn:
+            service.ingest_records(conn, [{
+                "text": "27湖南单招求考纲", "nickname": "历史数据用户",
+                "author_id": "legacy_u1", "author_region": "湖南", "video_id": "legacy_v1",
+            }])
+            # 模拟历史记录尚未回填新字段
+            conn.execute(
+                "UPDATE leads SET ip_location = '', last_collected_at = '', last_active_at = '' "
+                "WHERE unique_key = 'legacy_u1'"
+            )
+        db.init_db()
+        with db.session() as conn:
+            row = conn.execute("SELECT * FROM leads WHERE unique_key = 'legacy_u1'").fetchone()
+            self.assertEqual(row["ip_location"], "湖南")
+            self.assertEqual(row["last_collected_at"], row["last_seen"])
+            self.assertEqual(row["last_active_at"], "")
+            self.assertEqual(row["deleted_at"], "")
+
+    def test_rework1_unknown_active_time_not_backfilled_and_safe_sort_cleanup(self) -> None:
+        with db.session() as conn:
+            # 1) 缺失真实发布时间时，last_active_at 必须为空，不得用采集时间冒充
+            service.ingest_records(conn, [
+                {
+                    "text": "666", "nickname": "无发布时间新采", "author_id": "rw1_no_pub_new",
+                    "author_region": "湖南", "video_id": "v1",
+                    "captured_at": "2026-12-22T09:00:00+00:00",
+                },
+                {
+                    "text": "666", "nickname": "无发布时间早采", "author_id": "rw1_no_pub_old",
+                    "author_region": "湖南", "video_id": "v2",
+                    "captured_at": "2026-12-20T09:00:00+00:00",
+                },
+                {
+                    "text": "666", "nickname": "有真实发布时间", "author_id": "rw1_has_pub",
+                    "author_region": "湖南", "video_id": "v3", "cid": "cid_rw1_3",
+                    "comment_published_at": "2026-12-18T10:00:00+00:00",
+                    "captured_at": "2026-12-19T09:00:00+00:00",
+                },
+            ])
+            leads = {i["nickname"]: i for i in service.list_leads(conn)["items"]}
+            self.assertEqual(leads["无发布时间新采"]["last_active_at"], "")
+            self.assertEqual(leads["无发布时间早采"]["last_active_at"], "")
+            self.assertEqual(leads["有真实发布时间"]["last_active_at"], "2026-12-18T10:00:00+00:00")
+
+            # 2) 模拟旧迁移虚假回填后再次 init_db()，应自动清零虚假活跃时间
+            conn.execute(
+                "UPDATE leads SET last_active_at = last_collected_at WHERE unique_key = 'rw1_no_pub_new'"
+            )
+        db.init_db()
+        with db.session() as conn:
+            row = conn.execute("SELECT last_active_at FROM leads WHERE unique_key = 'rw1_no_pub_new'").fetchone()
+            self.assertEqual(row["last_active_at"], "")
+            service.rescore_all(conn)
+            row2 = conn.execute("SELECT last_active_at FROM leads WHERE unique_key = 'rw1_no_pub_new'").fetchone()
+            self.assertEqual(row2["last_active_at"], "")
+
+            # 3) 排序逻辑：按最近活跃排序时，有真实活跃时间排前，未知活跃按最近采集时间降序
+            ordered = [i["nickname"] for i in service.list_leads(conn, sort="last_active")["items"]]
+            self.assertEqual(ordered, ["有真实发布时间", "无发布时间新采", "无发布时间早采"])
+
+            # 4) 过期清理：未知活跃时间（近期采集，或甚至采集时间也为空）不得被误清理
+            conn.execute(
+                "UPDATE leads SET last_collected_at = '', last_seen = '' WHERE unique_key = 'rw1_no_pub_old'"
+            )
+            preview = service.cleanup_expired_leads(conn, dry_run=True)
+            self.assertEqual(preview["count"], 0)
+
+            # 5) 导出 CSV / XLSX 对未知活跃时间显示“未知”
+            csv_rows = list(csv.reader(io.StringIO(service.export_leads_csv(conn).lstrip("\ufeff"))))
+            header = csv_rows[0]
+            active_idx = header.index("真实活跃时间")
+            row_by_nick = {r[1]: r for r in csv_rows[1:]}
+            self.assertEqual(row_by_nick["无发布时间新采"][active_idx], "未知")
+            self.assertEqual(row_by_nick["有真实发布时间"][active_idx], "2026-12-18T10:00:00+00:00")
+
+    def test_rework2_duplicate_collect_preserves_active_time_and_rescore_preserves_last_collected(self) -> None:
+        with db.session() as conn:
+            # 1) 有真实发布时间的评论重复采集：只更新最近采集时间，不得更新真实活跃时间
+            service.ingest_records(conn, [{
+                "text": "27单招求考纲", "nickname": "复采甲", "sec_uid": "rw2_u1",
+                "author_region": "湖南", "video_id": "v_rw2_1", "cid": "cid_rw2_1",
+                "comment_published_at": "2025-11-01T10:00:00+00:00",
+                "captured_at": "2026-12-20T08:00:00+00:00",
+            }])
+            service.ingest_records(conn, [{
+                "text": "27单招求考纲", "nickname": "复采甲", "sec_uid": "rw2_u1",
+                "author_region": "湖南", "video_id": "v_rw2_1", "cid": "cid_rw2_1",
+                "captured_at": "2026-12-22T10:00:00+00:00",
+            }])
+            # 2) 无真实发布时间的评论重复采集：只更新最近采集时间，活跃时间仍为空
+            service.ingest_records(conn, [{
+                "text": "湖南单招怎么报名", "nickname": "复采乙", "sec_uid": "rw2_u2",
+                "author_region": "湖南", "video_id": "v_rw2_2",
+                "captured_at": "2026-12-20T08:00:00+00:00",
+            }])
+            service.ingest_records(conn, [{
+                "text": "湖南单招怎么报名", "nickname": "复采乙", "sec_uid": "rw2_u2",
+                "author_region": "湖南", "video_id": "v_rw2_2",
+                "captured_at": "2026-12-22T10:00:00+00:00",
+            }])
+
+            leads = {i["nickname"]: i for i in service.list_leads(conn)["items"]}
+            self.assertEqual(leads["复采甲"]["last_collected_at"], "2026-12-22T10:00:00+00:00")
+            self.assertEqual(leads["复采甲"]["last_active_at"], "2025-11-01T10:00:00+00:00")
+            self.assertEqual(leads["复采乙"]["last_collected_at"], "2026-12-22T10:00:00+00:00")
+            self.assertEqual(leads["复采乙"]["last_active_at"], "")
+
+            # 3) 重新评分不得导致最近采集时间回退到旧证据的 captured_at
+            service.rescore_all(conn)
+            leads_after = {i["nickname"]: i for i in service.list_leads(conn)["items"]}
+            self.assertEqual(leads_after["复采甲"]["last_collected_at"], "2026-12-22T10:00:00+00:00")
+            self.assertEqual(leads_after["复采甲"]["last_active_at"], "2025-11-01T10:00:00+00:00")
+            self.assertEqual(leads_after["复采乙"]["last_collected_at"], "2026-12-22T10:00:00+00:00")
+            self.assertEqual(leads_after["复采乙"]["last_active_at"], "")
+
+    def test_rework3_all_videos_failed_returns_failed_not_partial_success(self) -> None:
+        # 搜索命中了视频，但全部尝试的视频均失败（成功数为 0）→ 必须返回 failed，不能返回 partial_success
+        status, reason, _msg = service.evaluate_task_outcome(
+            {
+                "search_hits": 3, "videos_attempted": 3, "videos_succeeded": 0,
+                "videos_failed": 3, "scanned_videos": 0, "comments_seen": 0, "errors": 3,
+            },
+            [
+                {"type": "video", "keyword": "湖南单招", "video_id": "v1", "reason": "页面解析异常"},
+                {"type": "video", "keyword": "湖南单招", "video_id": "v2", "reason": "页面解析异常"},
+                {"type": "video", "keyword": "湖南单招", "video_id": "v3", "reason": "超时"},
+            ],
+        )
+        self.assertEqual(status, "failed")
+        self.assertTrue(reason)
+
+        # 有成功视频也有失败视频 → partial_success
+        status2, _, _ = service.evaluate_task_outcome(
+            {
+                "search_hits": 3, "videos_attempted": 3, "videos_succeeded": 2,
+                "videos_failed": 1, "scanned_videos": 2, "comments_seen": 10, "new_leads": 3, "errors": 1,
+            },
+            [{"type": "video", "keyword": "湖南单招", "video_id": "v3", "reason": "超时"}],
+        )
+        self.assertEqual(status2, "partial_success")
+
+        # 真实零评论视频（全部成功，无解析异常）→ completed
+        status3, _, _ = service.evaluate_task_outcome(
+            {
+                "search_hits": 2, "videos_attempted": 2, "videos_succeeded": 2,
+                "videos_failed": 0, "scanned_videos": 2, "comments_seen": 0, "errors": 0,
+            },
+            [],
+        )
+        self.assertEqual(status3, "completed")
+
+    def test_rework4_mixed_failed_task_precise_retry_preserves_video_keywords(self) -> None:
+        with db.session() as conn:
+            t = service.create_task(conn, {"mode": "real", "keywords": ["湖南单招", "长沙单招", "株洲单招"]})
+            service.update_task(
+                conn, t["id"], status="partial_success", finished=True,
+                failure_reason="1 个关键词和 2 个视频失败",
+                failed_items=[
+                    {"type": "keyword", "keyword": "长沙单招", "reason": "搜索页解析异常"},
+                    {"type": "video", "keyword": "湖南单招", "video_id": "v_hn_fail", "reason": "评论区加载失败"},
+                    {"type": "video", "keyword": "株洲单招", "video_id": "v_zz_fail", "reason": "页面超时"},
+                ],
+            )
+            retry = service.create_retry_task(conn, t["id"])
+            self.assertEqual(retry["parent_task_id"], t["id"])
+            # 仅重搜失败关键词，不得重搜已成功的湖南单招/株洲单招
+            self.assertEqual(retry["config"]["retry_keywords"], ["长沙单招"])
+            # 不得丢弃失败视频 ID，且保留各自原始关键词
+            self.assertEqual(retry["config"]["retry_video_ids"], ["v_hn_fail", "v_zz_fail"])
+            self.assertEqual(
+                retry["config"]["retry_videos"],
+                [
+                    {"video_id": "v_hn_fail", "keyword": "湖南单招"},
+                    {"video_id": "v_zz_fail", "keyword": "株洲单招"},
+                ],
+            )
+
+    def test_rework5_legacy_comment_dedup_backfills_cid_and_rejects_ambiguity(self) -> None:
+        with db.session() as conn:
+            # 1) 历史评论无 cid 与发布时间，新采集到同一评论带 cid 与发布时间 → 补全原证据，不重复入库
+            first = service.ingest_records(conn, [{
+                "text": "27单招求考纲，长沙民政多少分", "nickname": "历史同学",
+                "sec_uid": "MS4w_legacy_5", "author_region": "湖南", "video_id": "v_500",
+                "captured_at": "2026-12-20T08:00:00+00:00",
+            }])
+            self.assertEqual(first["new_evidence"], 1)
+
+            second = service.ingest_records(conn, [{
+                "text": "27单招求考纲，长沙民政多少分", "nickname": "历史同学",
+                "sec_uid": "MS4w_legacy_5", "author_region": "湖南", "video_id": "v_500",
+                "cid": "cid_backfill_500", "comment_published_at": "2026-12-19T12:00:00+00:00",
+                "captured_at": "2026-12-22T09:00:00+00:00",
+            }])
+            self.assertEqual(second["new_evidence"], 0)
+            self.assertEqual(second["skipped"], 1)
+            lead = [i for i in service.list_leads(conn)["items"] if i["platform_user_id"] == "MS4w_legacy_5"][0]
+            detail = service.get_lead(conn, lead["id"])
+            self.assertEqual(len(detail["evidences"]), 1)
+            self.assertEqual(detail["evidences"][0]["platform_comment_id"], "cid_backfill_500")
+            self.assertEqual(detail["evidences"][0]["comment_published_at"], "2026-12-19T12:00:00+00:00")
+            self.assertEqual(detail["last_collected_at"], "2026-12-22T09:00:00+00:00")
+            self.assertEqual(detail["last_active_at"], "2026-12-19T12:00:00+00:00")
+
+            # 2) 已补全 cid 后，同一用户在同一视频发的另一条不同 cid 的同文本评论不被误合并
+            third = service.ingest_records(conn, [{
+                "text": "27单招求考纲，长沙民政多少分", "nickname": "历史同学",
+                "sec_uid": "MS4w_legacy_5", "author_region": "湖南", "video_id": "v_500",
+                "cid": "cid_distinct_501", "comment_published_at": "2026-12-21T12:00:00+00:00",
+                "captured_at": "2026-12-22T09:30:00+00:00",
+            }])
+            self.assertEqual(third["new_evidence"], 1)
+            self.assertEqual(len(service.get_lead(conn, lead["id"])["evidences"]), 2)
+
+            # 3) 存在多条历史无 ID 候选（歧义）时，不得错误合并/覆盖任意历史证据
+            conn.execute(
+                "INSERT INTO evidences(lead_id, platform, platform_comment_id, video_id, text, author_region, "
+                "comment_published_at, captured_at, fingerprint) VALUES (?, 'douyin', '', 'v_ambig', '666', '湖南', '', '2026-12-20T01:00:00+00:00', 'fp_ambig_1')",
+                (lead["id"],),
+            )
+            conn.execute(
+                "INSERT INTO evidences(lead_id, platform, platform_comment_id, video_id, text, author_region, "
+                "comment_published_at, captured_at, fingerprint) VALUES (?, 'douyin', '', 'v_ambig', '666', '湖南', '', '2026-12-20T02:00:00+00:00', 'fp_ambig_2')",
+                (lead["id"],),
+            )
+            ambig = service.ingest_records(conn, [{
+                "text": "666", "nickname": "历史同学", "sec_uid": "MS4w_legacy_5",
+                "author_region": "湖南", "video_id": "v_ambig", "cid": "cid_ambig_new",
+                "captured_at": "2026-12-22T10:00:00+00:00",
+            }])
+            self.assertEqual(ambig["new_evidence"], 1)
+            old_empty_cids = conn.execute(
+                "SELECT COUNT(*) AS c FROM evidences WHERE lead_id = ? AND video_id = 'v_ambig' AND platform_comment_id = ''",
+                (lead["id"],),
+            ).fetchone()["c"]
+            self.assertEqual(old_empty_cids, 2)
+
+            # 4) 无稳定用户 ID 的匿名历史评论，不得与同名新带 ID 用户错误合并
+            service.ingest_records(conn, [{
+                "text": "求单招资料", "nickname": "同名无ID", "author_region": "湖南",
+                "video_id": "v_600", "captured_at": "2026-12-20T08:00:00+00:00",
+            }])
+            anon_res = service.ingest_records(conn, [{
+                "text": "求单招资料", "nickname": "同名无ID", "sec_uid": "MS4w_real_600",
+                "author_region": "湖南", "video_id": "v_600", "cid": "cid_600",
+                "captured_at": "2026-12-22T09:00:00+00:00",
+            }])
+            self.assertEqual(anon_res["new_leads"], 1)
+            self.assertEqual(anon_res["new_evidence"], 1)
+
+    def test_round2_issue2_legacy_merge_temporal_validation_and_conflict_guard(self) -> None:
+        with db.session() as conn:
+            # 1) 历史证据采集于 12-20，新评论发布于 12-21（明显晚于历史采集时间）→ 即便同用户/视频/正文也不得合并
+            service.ingest_records(conn, [{
+                "text": "27单招求考纲", "nickname": "时序测试甲", "sec_uid": "MS4w_r2_t1",
+                "author_region": "湖南", "video_id": "v_r2_1",
+                "captured_at": "2026-12-20T08:00:00+00:00",
+            }])
+            later_pub = service.ingest_records(conn, [{
+                "text": "27单招求考纲", "nickname": "时序测试甲", "sec_uid": "MS4w_r2_t1",
+                "author_region": "湖南", "video_id": "v_r2_1", "cid": "cid_r2_later",
+                "comment_published_at": "2026-12-21T08:00:00+00:00",
+                "captured_at": "2026-12-22T08:00:00+00:00",
+            }])
+            self.assertEqual(later_pub["new_evidence"], 1)
+            lead1 = [i for i in service.list_leads(conn)["items"] if i["platform_user_id"] == "MS4w_r2_t1"][0]
+            evs1 = service.get_lead(conn, lead1["id"])["evidences"]
+            self.assertEqual(len(evs1), 2)
+            # 历史证据的空 cid 未被错误覆盖
+            self.assertEqual(sum(1 for e in evs1 if e["platform_comment_id"] == ""), 1)
+            self.assertEqual(sum(1 for e in evs1 if e["platform_comment_id"] == "cid_r2_later"), 1)
+
+            # 2) 历史无 cid 证据已有真实发布时间 12-18，新评论发布时间 12-19（存在发布时间冲突）→ 禁止错误合并
+            service.ingest_records(conn, [{
+                "text": "长沙民政多少分", "nickname": "时序测试乙", "sec_uid": "MS4w_r2_t2",
+                "author_region": "湖南", "video_id": "v_r2_2",
+                "comment_published_at": "2026-12-18T10:00:00+00:00",
+                "captured_at": "2026-12-20T08:00:00+00:00",
+            }])
+            conflict_pub = service.ingest_records(conn, [{
+                "text": "长沙民政多少分", "nickname": "时序测试乙", "sec_uid": "MS4w_r2_t2",
+                "author_region": "湖南", "video_id": "v_r2_2", "cid": "cid_r2_conflict",
+                "comment_published_at": "2026-12-19T10:00:00+00:00",
+                "captured_at": "2026-12-22T08:00:00+00:00",
+            }])
+            self.assertEqual(conflict_pub["new_evidence"], 1)
+            lead2 = [i for i in service.list_leads(conn)["items"] if i["platform_user_id"] == "MS4w_r2_t2"][0]
+            self.assertEqual(len(service.get_lead(conn, lead2["id"])["evidences"]), 2)
+
+            # 3) 合法补全：新评论发布时间 12-19 早于历史采集时间 12-20，且历史证据无发布时间 → 允许合并补全
+            service.ingest_records(conn, [{
+                "text": "湖南铁道怎么样", "nickname": "时序测试丙", "sec_uid": "MS4w_r2_t3",
+                "author_region": "湖南", "video_id": "v_r2_3",
+                "captured_at": "2026-12-20T08:00:00+00:00",
+            }])
+            valid_merge = service.ingest_records(conn, [{
+                "text": "湖南铁道怎么样", "nickname": "时序测试丙", "sec_uid": "MS4w_r2_t3",
+                "author_region": "湖南", "video_id": "v_r2_3", "cid": "cid_r2_valid",
+                "comment_published_at": "2026-12-19T08:00:00+00:00",
+                "captured_at": "2026-12-22T08:00:00+00:00",
+            }])
+            self.assertEqual(valid_merge["new_evidence"], 0)
+            self.assertEqual(valid_merge["skipped"], 1)
+
+    def test_round2_issue4_unknown_active_time_cleanup_protection_and_opt_in(self) -> None:
+        with db.session() as conn:
+            old_ts = "2020-01-01T00:00:00+00:00"
+            service.ingest_records(conn, [
+                # 真实活跃时间未知，但采集时间很久以前（2020）
+                {
+                    "text": "666", "nickname": "未知活跃旧采", "author_id": "r2_unk_old",
+                    "author_region": "湖南", "video_id": "v_c1", "captured_at": old_ts,
+                },
+                # 真实活跃时间明确已过期（2020）
+                {
+                    "text": "666", "nickname": "已知活跃过期", "author_id": "r2_known_old",
+                    "author_region": "湖南", "video_id": "v_c2", "cid": "cid_c2",
+                    "comment_published_at": old_ts, "captured_at": "2026-12-20T00:00:00+00:00",
+                },
+            ])
+            # 1) 默认模式（include_unknown_active=False）：禁止将未知活跃时间线索认定为长期未活跃
+            preview_default = service.cleanup_expired_leads(conn, dry_run=True)
+            self.assertFalse(preview_default["include_unknown_active"])
+            self.assertEqual(preview_default["count"], 1)
+            self.assertEqual(preview_default["by_active_time_count"], 1)
+            self.assertEqual(preview_default["by_collected_time_count"], 0)
+            self.assertEqual(preview_default["unknown_active_skipped_count"], 1)
+            self.assertEqual(preview_default["sample"][0]["nickname"], "已知活跃过期")
+            self.assertEqual(preview_default["sample"][0]["cleanup_basis"], "last_active_at")
+
+            # 2) 显式开启按采集时间清理未知活跃时间线索（include_unknown_active=True）：预览明确区分两种依据
+            preview_opt_in = service.cleanup_expired_leads(conn, dry_run=True, include_unknown_active=True)
+            self.assertTrue(preview_opt_in["include_unknown_active"])
+            self.assertEqual(preview_opt_in["count"], 2)
+            self.assertEqual(preview_opt_in["by_active_time_count"], 1)
+            self.assertEqual(preview_opt_in["by_collected_time_count"], 1)
+            self.assertEqual(preview_opt_in["unknown_active_skipped_count"], 0)
+            basis_map = {item["nickname"]: item["cleanup_basis"] for item in preview_opt_in["sample"]}
+            self.assertEqual(basis_map["已知活跃过期"], "last_active_at")
+            self.assertEqual(basis_map["未知活跃旧采"], "last_collected_at")
+
+            # 3) 默认执行清理只清理已知活跃过期的 1 条，保留未知活跃线索
+            cleaned_default = service.cleanup_expired_leads(conn, dry_run=False)
+            self.assertEqual(cleaned_default["moved_to_trash"], 1)
+            remaining = {i["nickname"] for i in service.list_leads(conn)["items"]}
+            self.assertEqual(remaining, {"未知活跃旧采"})
+
+            # 4) 显式开启后执行清理，才清理按采集时间超期的未知活跃线索
+            cleaned_opt_in = service.cleanup_expired_leads(conn, dry_run=False, include_unknown_active=True)
+            self.assertEqual(cleaned_opt_in["moved_to_trash"], 1)
+            self.assertEqual(service.list_leads(conn)["total"], 0)
+
+
 
 
 if __name__ == "__main__":

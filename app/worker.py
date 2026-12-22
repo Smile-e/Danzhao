@@ -89,7 +89,10 @@ def main() -> int:
         from collector.douyin_collector import run_task
     except ModuleNotFoundError as exc:
         with db.session() as conn:
-            service.update_task(conn, args.task_id, status="failed", finished=True, error=str(exc))
+            service.update_task(
+                conn, args.task_id, status="failed", finished=True,
+                error=str(exc), failure_reason=str(exc),
+            )
         print(f"无法加载抖音采集器：{exc}", flush=True)
         return 1
     try:
@@ -97,8 +100,11 @@ def main() -> int:
     except Exception as exc:  # 采集器内部会尽量自行更新状态，这里兜底
         with db.session() as conn:
             current = service.get_task(conn, args.task_id)
-            if current["status"] not in service.TERMINAL_TASK_STATUSES:
-                service.update_task(conn, args.task_id, status="failed", finished=True, error=str(exc))
+            if service.is_task_active(current):
+                service.update_task(
+                    conn, args.task_id, status="failed", finished=True,
+                    error=str(exc), failure_reason=str(exc),
+                )
         print(f"任务异常退出：{exc}", flush=True)
         return 1
 

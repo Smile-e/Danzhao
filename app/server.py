@@ -47,7 +47,10 @@ class TaskManager:
                 raise service.ServiceError("抖音登录窗口已打开，请在弹出的 Chrome 中完成登录")
             with db.session() as conn:
                 active_real = conn.execute(
-                    "SELECT id FROM tasks WHERE mode = 'real' AND status IN ('queued', 'running', 'stopping') LIMIT 1"
+                    "SELECT id FROM tasks WHERE mode = 'real' AND ("
+                    "status IN ('queued', 'running', 'stopping') "
+                    "OR (status = 'waiting_verification' AND finished_at IS NULL)"
+                    ") LIMIT 1"
                 ).fetchone()
                 if active_real:
                     raise service.ServiceError(f"真实采集任务 #{active_real['id']} 正在使用浏览器，请等待结束后再登录")
@@ -85,7 +88,7 @@ class TaskManager:
                 raise service.ServiceError("任务正在运行")
             with db.session() as conn:
                 task = service.get_task(conn, task_id)
-                if task["status"] not in ("queued", "failed", "stopped", "interrupted"):
+                if service.is_task_active(task) and task["status"] != "queued":
                     raise service.ServiceError("任务当前状态不可启动")
                 log_path = LOG_DIR / f"task-{task_id}.log"
                 with open(log_path, "a", encoding="utf-8") as handle:
@@ -95,7 +98,7 @@ class TaskManager:
                 service.update_task(
                     conn, task_id, status="queued", log_path=str(log_path), started=True,
                     stats={**task.get("stats", {}), "progress": 0, "message": "任务已进入队列"},
-                    error="",
+                    error="", failure_reason="",
                 )
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
@@ -137,12 +140,13 @@ class TaskManager:
                 if task["status"] == "stopping":
                     service.update_task(
                         conn, task_id, status="stopped", finished=True,
+                        failure_reason="用户手动停止任务",
                         stats={**task.get("stats", {}), "message": "任务已停止"},
                     )
-                elif task["status"] not in service.TERMINAL_TASK_STATUSES:
+                elif service.is_task_active(task):
                     error = f"采集进程异常退出（退出码 {code}），请查看运行日志"
                     service.update_task(
-                        conn, task_id, status="failed", finished=True, error=error,
+                        conn, task_id, status="failed", finished=True, error=error, failure_reason=error,
                         stats={**task.get("stats", {}), "message": error},
                     )
         except Exception:
@@ -151,7 +155,7 @@ class TaskManager:
     def stop(self, task_id: int) -> Dict[str, Any]:
         with db.session() as conn:
             task = service.get_task(conn, task_id)
-            if task["status"] in service.TERMINAL_TASK_STATUSES:
+            if not service.is_task_active(task):
                 return {"ok": True, "task_id": task_id, "status": task["status"]}
             service.update_task(
                 conn, task_id, status="stopping",
@@ -179,9 +183,10 @@ class TaskManager:
         time.sleep(0.4)
         with db.session() as conn:
             current = service.get_task(conn, task_id)
-            if current["status"] not in service.TERMINAL_TASK_STATUSES:
+            if service.is_task_active(current):
                 service.update_task(
                     conn, task_id, status="stopped", finished=True,
+                    failure_reason="用户手动停止任务",
                     stats={**current.get("stats", {}), "message": "任务已停止"},
                 )
             current = service.get_task(conn, task_id)
@@ -193,8 +198,10 @@ class TaskManager:
             task = service.get_task(conn, task_id)
             if task["mode"] == "real":
                 active_real = conn.execute(
-                    "SELECT id FROM tasks WHERE mode = 'real' AND status IN ('queued', 'running', 'stopping') "
-                    "AND id != ? ORDER BY id DESC LIMIT 1",
+                    "SELECT id FROM tasks WHERE mode = 'real' AND ("
+                    "status IN ('queued', 'running', 'stopping') "
+                    "OR (status = 'waiting_verification' AND finished_at IS NULL)"
+                    ") AND id != ? ORDER BY id DESC LIMIT 1",
                     (task_id,),
                 ).fetchone()
                 if active_real:
@@ -203,15 +210,17 @@ class TaskManager:
                     )
             service.update_task(
                 conn, task_id, status="queued", finished=False,
-                stats={"progress": 0, "scanned_videos": 0, "comments_seen": 0,
+                stats={"progress": 0, "search_hits": 0, "scanned_videos": 0,
+                       "videos_attempted": 0, "videos_succeeded": 0, "videos_failed": 0,
+                       "comments_seen": 0,
                        "new_leads": 0, "updated_leads": 0, "new_evidence": 0,
                        "skipped": 0, "filtered_region": 0, "skipped_videos_region": 0,
                        "skipped_videos_dup": 0, "replies_expanded": 0, "errors": 0,
                        "message": "重新进入队列"},
-                error="", started=True,
+                error="", failure_reason="", failed_items=[], started=True,
             )
             conn.execute(
-                "UPDATE tasks SET finished_at = NULL, started_at = ?, error = NULL WHERE id = ?",
+                "UPDATE tasks SET finished_at = NULL, started_at = ?, error = NULL, failure_reason = '' WHERE id = ?",
                 (db.now_iso(), task_id),
             )
         return self.launch(task_id)
@@ -405,10 +414,24 @@ class RadarHandler(BaseHTTPRequestHandler):
                 headers,
             )
             return
+        if method == "GET" and path == "/api/leads/trash":
+            filters = self._lead_query(query)
+            filters["deleted"] = "1"
+            filters["sort"] = query.get("sort") or "deleted_at"
+            with db.session() as conn:
+                self._json({"ok": True, **service.list_leads(conn, **filters)})
+            return
         if method == "GET" and path == "/api/leads":
             filters = self._lead_query(query)
             with db.session() as conn:
                 self._json({"ok": True, **service.list_leads(conn, **filters)})
+            return
+        match = re.fullmatch(r"/api/leads/(\d+)/restore", path)
+        if match and method == "POST":
+            lead_id = int(match.group(1))
+            with db.session() as conn:
+                result = service.restore_leads(conn, [lead_id])
+            self._json({"ok": True, **result})
             return
         match = re.fullmatch(r"/api/leads/(\d+)", path)
         if match:
@@ -424,9 +447,25 @@ class RadarHandler(BaseHTTPRequestHandler):
                 return
             if method == "DELETE":
                 with db.session() as conn:
-                    service.bulk_leads(conn, [lead_id], "delete")
-                self._json({"ok": True})
+                    result = service.trash_leads(conn, [lead_id], reason="manual_delete")
+                self._json({"ok": True, **result})
                 return
+        if method == "POST" and path == "/api/leads/restore":
+            ids = payload.get("ids") or []
+            if not isinstance(ids, list):
+                raise service.ServiceError("ids 必须是列表")
+            with db.session() as conn:
+                result = service.restore_leads(conn, ids)
+            self._json({"ok": True, **result})
+            return
+        if method == "POST" and path == "/api/leads/trash/purge":
+            ids = payload.get("ids") or []
+            if not isinstance(ids, list):
+                raise service.ServiceError("ids 必须是列表")
+            with db.session() as conn:
+                result = service.purge_leads(conn, ids)
+            self._json({"ok": True, **result})
+            return
         if method == "POST" and path == "/api/leads/bulk":
             ids = payload.get("ids") or []
             if not isinstance(ids, list):
@@ -441,13 +480,19 @@ class RadarHandler(BaseHTTPRequestHandler):
             self._json({"ok": True, "rescored": rescored})
             return
         if method == "POST" and path == "/api/leads/cleanup-preview":
+            include_unknown = service._truthy(payload.get("include_unknown_active"))
             with db.session() as conn:
-                result = service.cleanup_expired_leads(conn, dry_run=True)
+                result = service.cleanup_expired_leads(
+                    conn, dry_run=True, include_unknown_active=include_unknown
+                )
             self._json({"ok": True, **result})
             return
         if method == "POST" and path == "/api/leads/cleanup":
+            include_unknown = service._truthy(payload.get("include_unknown_active"))
             with db.session() as conn:
-                result = service.cleanup_expired_leads(conn, dry_run=False)
+                result = service.cleanup_expired_leads(
+                    conn, dry_run=False, include_unknown_active=include_unknown
+                )
             self._json({"ok": True, **result})
             return
         if method == "GET" and path == "/api/keywords":
@@ -503,7 +548,7 @@ class RadarHandler(BaseHTTPRequestHandler):
             if method == "DELETE":
                 with db.session() as conn:
                     task = service.get_task(conn, task_id)
-                    if task["status"] not in service.TERMINAL_TASK_STATUSES:
+                    if service.is_task_active(task):
                         raise service.ServiceError("请先停止运行中的任务")
                     conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
                 try:
@@ -512,7 +557,7 @@ class RadarHandler(BaseHTTPRequestHandler):
                     pass
                 self._json({"ok": True})
                 return
-        match = re.fullmatch(r"/api/tasks/(\d+)/(stop|restart|log)", path)
+        match = re.fullmatch(r"/api/tasks/(\d+)/(stop|restart|retry-failed|log)", path)
         if match:
             task_id, action = int(match.group(1)), match.group(2)
             if action == "log" and method == "GET":
@@ -533,9 +578,28 @@ class RadarHandler(BaseHTTPRequestHandler):
             if action == "restart" and method == "POST":
                 with db.session() as conn:
                     task = service.get_task(conn, task_id)
-                if task["status"] not in service.TERMINAL_TASK_STATUSES:
+                if service.is_task_active(task):
                     raise service.ServiceError("任务仍在运行，请先停止")
                 self._json(self.manager.restart(task_id))
+                return
+            if action == "retry-failed" and method == "POST":
+                with db.session() as conn:
+                    retry_task = service.create_retry_task(conn, task_id)
+                if payload.get("auto_start", True):
+                    try:
+                        launched = self.manager.launch(retry_task["id"])
+                    except Exception:
+                        with db.session() as conn:
+                            service.update_task(
+                                conn, retry_task["id"], status="failed",
+                                error="重试任务启动失败", failure_reason="重试任务启动失败", finished=True,
+                            )
+                        raise
+                    with db.session() as conn:
+                        retry_task = service.get_task(conn, retry_task["id"])
+                    self._json({"ok": True, "task": retry_task, **launched}, 201)
+                else:
+                    self._json({"ok": True, "task": retry_task}, 201)
                 return
         if method in ("POST", "PUT") and path in ("/api/ingest", "/api/import"):
             records = payload.get("records")
@@ -603,9 +667,10 @@ class RadarHandler(BaseHTTPRequestHandler):
             "hide_noise": query.get("hide_noise") if query.get("hide_noise") in ("1", "true") else None,
             "hide_creator": query.get("hide_creator") if query.get("hide_creator") in ("1", "true") else None,
             "due_follow": query.get("due_follow") if query.get("due_follow") in ("1", "true") else None,
+            "deleted": query.get("deleted") if query.get("deleted") in ("1", "true") else None,
         }
         if not for_export:
-            allowed_sorts = ("score", "last_seen", "created_at", "next_follow")
+            allowed_sorts = ("score", "last_seen", "last_active", "last_collected", "created_at", "next_follow", "deleted_at")
             filters.update({
                 "sort": query.get("sort") if query.get("sort") in allowed_sorts else "score",
                 "page": self._int_param(query, "page", 1) or 1,

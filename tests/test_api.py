@@ -351,7 +351,7 @@ class ApiTests(unittest.TestCase):
         self.assertIn("chrome_profile_updated_at", sys_info)
 
         self.request("POST", "/api/import", {"records": [
-            {"text": "666", "nickname": "旧水评", "author_id": "old_1", "author_region": "湖南", "captured_at": "2020-01-01T00:00:00+00:00"},
+            {"text": "666", "nickname": "旧水评", "author_id": "old_1", "author_region": "湖南", "comment_published_at": "2020-01-01T00:00:00+00:00", "captured_at": "2020-01-01T00:00:00+00:00"},
         ]})
         status, preview = self.request("POST", "/api/leads/cleanup-preview", {})
         self.assertEqual(status, 200)
@@ -361,6 +361,131 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(cleaned["deleted"], 1)
         status, listing = self.request("GET", "/api/leads")
         self.assertEqual(listing["total"], 0)
+
+    def test_stage1_trash_restore_purge_batch_logs_and_retry_api(self) -> None:
+        self.request("POST", "/api/import", {"records": [
+            {
+                "text": "27单招求考纲，湖南铁道怎么样", "nickname": "回收站测试",
+                "sec_uid": "trash_u1", "author_region": "湖南", "cid": "cid_api_1",
+                "create_time": 1766100000,
+            },
+        ]})
+        lead_id = self.request("GET", "/api/leads")[1]["items"][0]["id"]
+
+        # 批量改状态产生 batch_status 日志
+        status, bulk = self.request("POST", "/api/leads/bulk", {"ids": [lead_id], "action": "status", "value": "contacted"})
+        self.assertEqual(status, 200)
+        self.assertEqual(bulk["affected"], 1)
+        detail = self.request("GET", f"/api/leads/{lead_id}")[1]["lead"]
+        self.assertEqual(detail["follow_logs"][0]["action_type"], "batch_status")
+        self.assertEqual(detail["follow_logs"][0]["source"], "batch")
+
+        # 单条删除进入回收站，再恢复
+        status, del_res = self.request("DELETE", f"/api/leads/{lead_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.request("GET", "/api/leads")[1]["total"], 0)
+        self.assertEqual(self.request("GET", "/api/leads/trash")[1]["total"], 1)
+
+        status, res_restore = self.request("POST", f"/api/leads/{lead_id}/restore", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(res_restore["affected"], 1)
+        self.assertEqual(self.request("GET", "/api/leads")[1]["total"], 1)
+
+        # 导出包含独立地域列与活跃时间列
+        status, csv_body, _ = self.request("GET", "/api/leads/export", raw=True)
+        self.assertEqual(status, 200)
+        csv_text = csv_body.decode("utf-8-sig")
+        self.assertIn("IP属地", csv_text)
+        self.assertIn("评论提及地域", csv_text)
+        self.assertIn("意向院校地域", csv_text)
+        self.assertIn("真实活跃时间", csv_text)
+
+        # 移入回收站后彻底删除
+        self.request("DELETE", f"/api/leads/{lead_id}")
+        status, purge_res = self.request("POST", "/api/leads/trash/purge", {"ids": [lead_id]})
+        self.assertEqual(status, 200)
+        self.assertEqual(purge_res["affected"], 1)
+        self.assertEqual(self.request("GET", "/api/leads/trash")[1]["total"], 0)
+
+        # 失败部分重试接口（auto_start=False 避免在测试中启动真实 Chrome）
+        with db.session() as conn:
+            t = service.create_task(conn, {"mode": "real", "keywords": ["湖南单招", "长沙单招"]})
+            service.update_task(
+                conn, t["id"], status="partial_success", finished=True,
+                failure_reason="1 个视频采集超时",
+                failed_items=[{"type": "video", "keyword": "长沙单招", "video_id": "v_fail_1", "reason": "timeout"}],
+            )
+            src_id = t["id"]
+        status, retry_res = self.request("POST", f"/api/tasks/{src_id}/retry-failed", {"auto_start": False})
+        self.assertEqual(status, 201)
+        self.assertEqual(retry_res["task"]["parent_task_id"], src_id)
+        self.assertEqual(retry_res["task"]["keywords"], ["长沙单招"])
+        self.assertEqual(retry_res["task"]["config"]["retry_video_ids"], ["v_fail_1"])
+
+    def test_rework_unknown_active_time_and_mixed_retry_api(self) -> None:
+        self.request("POST", "/api/import", {"records": [
+            {
+                "text": "27单招求考纲，湖南铁道怎么样", "nickname": "API未知活跃",
+                "sec_uid": "api_rw1_u1", "author_region": "湖南", "video_id": "v_api_1",
+            },
+        ]})
+        listing = self.request("GET", "/api/leads")[1]
+        self.assertEqual(listing["items"][0]["last_active_at"], "")
+
+        status, csv_body, _ = self.request("GET", "/api/leads/export", raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn("未知", csv_body.decode("utf-8-sig"))
+
+        status, xlsx_body, _ = self.request("GET", "/api/leads/export.xlsx", raw=True)
+        self.assertEqual(status, 200)
+        with zipfile.ZipFile(io.BytesIO(xlsx_body)) as wb:
+            sheet1 = wb.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            self.assertIn("未知", sheet1)
+
+        with db.session() as conn:
+            t = service.create_task(conn, {"mode": "real", "keywords": ["湖南单招", "长沙单招"]})
+            service.update_task(
+                conn, t["id"], status="partial_success", finished=True,
+                failure_reason="混合失败",
+                failed_items=[
+                    {"type": "keyword", "keyword": "长沙单招", "reason": "搜索异常"},
+                    {"type": "video", "keyword": "湖南单招", "video_id": "v_mix_1", "reason": "解析异常"},
+                ],
+            )
+            src_id = t["id"]
+        status, retry_res = self.request("POST", f"/api/tasks/{src_id}/retry-failed", {"auto_start": False})
+        self.assertEqual(status, 201)
+        cfg = retry_res["task"]["config"]
+        self.assertEqual(cfg["retry_keywords"], ["长沙单招"])
+        self.assertEqual(cfg["retry_video_ids"], ["v_mix_1"])
+        self.assertEqual(cfg["retry_videos"], [{"video_id": "v_mix_1", "keyword": "湖南单招"}])
+
+    def test_round2_cleanup_unknown_active_opt_in_api(self) -> None:
+        self.request("POST", "/api/import", {"records": [
+            {
+                "text": "666", "nickname": "API未知活跃旧采", "author_id": "api_unk_old",
+                "author_region": "湖南", "video_id": "v_api_c1", "captured_at": "2020-01-01T00:00:00+00:00",
+            },
+        ]})
+        # 默认不清理真实活跃时间未知的线索
+        status, p_default = self.request("POST", "/api/leads/cleanup-preview", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(p_default["count"], 0)
+        self.assertEqual(p_default["unknown_active_skipped_count"], 1)
+        self.assertFalse(p_default["include_unknown_active"])
+
+        # 显式开启 include_unknown_active 后才计入预览与清理
+        status, p_opt = self.request("POST", "/api/leads/cleanup-preview", {"include_unknown_active": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(p_opt["count"], 1)
+        self.assertEqual(p_opt["by_collected_time_count"], 1)
+        self.assertEqual(p_opt["sample"][0]["cleanup_basis"], "last_collected_at")
+
+        status, cleaned = self.request("POST", "/api/leads/cleanup", {"include_unknown_active": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(cleaned["moved_to_trash"], 1)
+
+
 
 
 if __name__ == "__main__":

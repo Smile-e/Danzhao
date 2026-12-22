@@ -8,8 +8,22 @@
 
   const STATUS = { new: { label: "待跟进" }, contacted: { label: "已联系" }, following: { label: "跟进中" }, converted: { label: "已转化" }, invalid: { label: "无效" } };
   const GRADE = { A: { label: "高意向" }, B: { label: "可培育" }, C: { label: "低意向" } };
-  const TASK_STATUS = { queued: "排队中", running: "采集中", stopping: "停止中", completed: "已完成", failed: "失败", stopped: "已停止", interrupted: "已中断" };
+  const TASK_STATUS = {
+    queued: "排队中",
+    running: "采集中",
+    stopping: "停止中",
+    waiting_verification: "等待验证",
+    completed: "成功",
+    partial_success: "部分成功",
+    no_results: "无搜索结果",
+    all_filtered: "全部被过滤",
+    login_expired: "登录失效",
+    failed: "采集失败",
+    stopped: "已停止",
+    interrupted: "已中断",
+  };
   const TASK_ACTIVE = new Set(["queued", "running", "stopping"]);
+  const isTaskActive = (task) => TASK_ACTIVE.has(task.status) || (task.status === "waiting_verification" && !task.finished_at);
   const PRIORITY_LABEL = { 1: "核心", 2: "拓展", 3: "观察" };
   const VIEW_META = {
     leads: { eyebrow: "LEAD OPERATIONS", title: "线索池", subtitle: "从抖音公开评论中识别有单招意向的学生，自动细分人群、需求与目标年份，按意向分优先跟进。" },
@@ -22,7 +36,7 @@
   const emptyFilters = () => ({
     q: "", grade: "", status: "", data_mode: "", has_contact: "",
     persona: "", need_type: "", year_tag: "", region: "", keyword: "",
-    hide_noise: "", hide_creator: "", due_follow: "",
+    hide_noise: "", hide_creator: "", due_follow: "", deleted: "",
   });
 
   const state = {
@@ -153,7 +167,7 @@
   // ---------- 导航与总览 ----------
   function hasActiveTasks() {
     const tasks = state.tasks.length ? state.tasks : ((state.overview && state.overview.tasks) || []);
-    return tasks.some((task) => TASK_ACTIVE.has(task.status));
+    return tasks.some((task) => isTaskActive(task));
   }
   function updateLiveDot() {
     const active = hasActiveTasks();
@@ -247,6 +261,7 @@
     $("#quickPriorityCount").textContent = Number(k.priority_new || 0);
     $("#quickContactCount").textContent = Number(k.contact_count || 0);
     $("#quickDueCount").textContent = dueCount;
+    if ($("#quickTrashCount")) $("#quickTrashCount").textContent = Number(k.trash_count || 0);
     $("#quickYearLabel").textContent = targetLabel;
 
     const taskProvince = $("#taskIpProvince");
@@ -338,6 +353,11 @@
     } else if (mode === "due_follow") {
       state.filters.due_follow = "1";
       state.leads.sort = "next_follow";
+    } else if (mode === "trash") {
+      state.filters.deleted = "1";
+      state.filters.hide_noise = "";
+      state.filters.hide_creator = "";
+      state.leads.sort = "deleted_at";
     }
     syncFilterControls();
     loadLeads(1).then(() => { if (state.overview) renderOverview(); }).catch(showError);
@@ -387,16 +407,26 @@
       const isDue = dateStr <= localTodayStr();
       followBadge = `<div class="follow-badge-row"><span class="mini-tag ${isDue ? "due" : "upcoming"}">${isDue ? "待回访" : "回访"} ${esc(dateStr.slice(5))}</span></div>`;
     }
+    const ipText = lead.ip_location || lead.region || "IP 未知";
+    const activeTime = lead.last_active_at || "";
+    const collectedTime = lead.last_collected_at || lead.last_seen;
+    const timeTooltip = `真实活跃：${activeTime ? fmtDateTime(activeTime) : "未知"} · 最近采集：${fmtDateTime(collectedTime)} · 首次发现：${fmtDateTime(lead.first_seen)}`;
+    const activeCellHtml = activeTime
+      ? `${esc(fmtRelative(activeTime))}<div class="time-sub">${esc(fmtDate(activeTime))}</div>`
+      : `未知<div class="time-sub">采 ${esc(fmtDate(collectedTime))}</div>`;
+    const rowActionHtml = lead.is_deleted
+      ? `<button class="row-action" type="button" data-restore-lead="${lead.id}">${icon("refresh")}恢复</button>`
+      : `<button class="row-action" type="button" data-open-lead="${lead.id}">详情 ${icon("arrow")}</button>`;
     return `<tr data-lead-id="${lead.id}">
       <td><input type="checkbox" class="lead-check" data-id="${lead.id}" aria-label="选择 ${esc(lead.nickname)}" ${state.leads.selected.has(lead.id) ? "checked" : ""}></td>
-      <td><div class="user-cell">${avatarHtml(lead.nickname)}<div style="min-width:0"><div class="nick" title="${esc(lead.nickname)}">${esc(lead.nickname)}</div><div class="meta"><span>${esc(lead.region || "地域未知")}</span>${profileInline}${lead.data_mode === "demo" ? `<span class="mini-tag demo">演示</span>` : ""}${lead.is_creator ? `<span class="mini-tag creator">机构</span>` : ""}${lead.is_noise ? `<span class="mini-tag noise">水评</span>` : ""}</div></div></div></td>
+      <td><div class="user-cell">${avatarHtml(lead.nickname)}<div style="min-width:0"><div class="nick" title="${esc(lead.nickname)}">${esc(lead.nickname)}</div><div class="meta"><span>${esc(ipText)}</span>${profileInline}${lead.data_mode === "demo" ? `<span class="mini-tag demo">演示</span>` : ""}${lead.is_creator ? `<span class="mini-tag creator">机构</span>` : ""}${lead.is_noise ? `<span class="mini-tag noise">水评</span>` : ""}</div></div></div></td>
       <td><div class="score-cell"><div class="score-line"><span class="score-num">${lead.score}</span><span class="grade-pill grade-${lead.grade}">${lead.grade} · ${GRADE[lead.grade]?.label || ""}</span></div><div class="score-reasons">${signalChips(lead.signals, 2)}</div></div></td>
       <td>${classifyHtml}</td>
       <td><div class="comment-cell"><div class="comment-text" title="${esc(lead.latest_text || "")}">${esc(lead.latest_text || "暂无评论正文")}</div><div class="comment-meta"><span class="kw-chip">${esc(lead.source_keyword || "未标记关键词")}</span><span>${lead.evidence_count || 0} 条证据</span>${videoLink}</div></div></td>
       <td><div class="contact-cell">${contactHtml}</div></td>
-      <td><select class="status-select s-${lead.status}" data-status-select="${lead.id}" aria-label="跟进状态">${statusOptions(lead.status)}</select>${followBadge}</td>
-      <td><div class="time-cell" title="${esc(fmtDateTime(lead.last_seen))}">${esc(fmtRelative(lead.last_seen))}<div class="time-sub">${esc(fmtDate(lead.last_seen))}</div></div></td>
-      <td><button class="row-action" type="button" data-open-lead="${lead.id}">详情 ${icon("arrow")}</button></td></tr>`;
+      <td><select class="status-select s-${lead.status}" data-status-select="${lead.id}" aria-label="跟进状态" ${lead.is_deleted ? "disabled" : ""}>${statusOptions(lead.status)}</select>${followBadge}</td>
+      <td><div class="time-cell" title="${esc(timeTooltip)}">${activeCellHtml}</div></td>
+      <td>${rowActionHtml}</td></tr>`;
   }
   function paginationNumbers(current, total) {
     if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
@@ -430,7 +460,12 @@
   }
   function updateBulkBar() {
     const count = state.leads.selected.size;
+    const isTrash = state.filters.deleted === "1";
     $("#bulkBar").classList.toggle("hidden", count === 0); $("#bulkCount").textContent = count;
+    $("#bulkStatus").classList.toggle("hidden", isTrash);
+    $("#btnBulkApply").classList.toggle("hidden", isTrash);
+    if ($("#btnBulkRestore")) $("#btnBulkRestore").classList.toggle("hidden", !isTrash);
+    if ($("#btnBulkDeleteText")) $("#btnBulkDeleteText").textContent = isTrash ? "彻底删除" : "移入回收站";
     const boxes = $$(".lead-check", $("#leadTableBody"));
     boxes.forEach((box) => { box.checked = state.leads.selected.has(Number(box.dataset.id)); });
     const allBox = $("#checkAllLeads");
@@ -525,15 +560,17 @@
 
     const evidenceHtml = (lead.evidences || []).map((item) => {
       const link = item.video_url ? `<a class="ev-link" href="${esc(item.video_url)}" target="_blank" rel="noopener noreferrer">${icon("external")}${esc(item.video_title || "查看原视频")}</a>` : `<span class="empty-note">${item.video_title ? esc(item.video_title) : "未记录视频链接"}</span>`;
-      return `<div class="evidence-card"><div class="ev-head"><span class="kw-chip">${esc(item.keyword || "未标记关键词")}</span><span>${esc(fmtDateTime(item.captured_at))}</span>${item.author_region ? `<span>· ${esc(item.author_region)}</span>` : ""}${item.like_count ? `<span>· ${item.like_count} 赞</span>` : ""}</div><p class="ev-text">${esc(item.text)}</p><div class="ev-foot">${link}</div></div>`;
+      const timeLabel = item.comment_published_at ? `发布 ${fmtDateTime(item.comment_published_at)}` : `发布 未知 · 采集 ${fmtDateTime(item.captured_at)}`;
+      return `<div class="evidence-card"><div class="ev-head"><span class="kw-chip">${esc(item.keyword || "未标记关键词")}</span><span>${esc(timeLabel)}</span>${item.author_region ? `<span>· IP ${esc(item.author_region)}</span>` : ""}${item.like_count ? `<span>· ${item.like_count} 赞</span>` : ""}</div><p class="ev-text">${esc(item.text)}</p><div class="ev-foot">${link}</div></div>`;
     }).join("") || `<div class="empty-note">暂无评论证据</div>`;
 
     const followLogsHtml = (lead.follow_logs || []).length
       ? `<div class="log-timeline">${lead.follow_logs.map((entry) => {
         const transition = entry.status_from && entry.status_to && entry.status_from !== entry.status_to
           ? `${STATUS[entry.status_from]?.label || entry.status_from} → ${STATUS[entry.status_to]?.label || entry.status_to}`
-          : (STATUS[entry.status_to]?.label || "记录更新");
-        return `<div class="log-item"><div class="log-item-head"><span>${esc(transition)}${entry.next_follow_at ? ` · 回访 ${esc(entry.next_follow_at)}` : ""}</span><span>${esc(fmtDateTime(entry.created_at))}</span></div>${entry.content ? `<div class="log-item-body">${esc(entry.content)}</div>` : ""}</div>`;
+          : (entry.action_type === "trash" ? "移入回收站" : entry.action_type === "restore" ? "从回收站恢复" : (STATUS[entry.status_to]?.label || "记录更新"));
+        const sourceTag = entry.source === "batch" ? `<span class="mini-tag">批量</span> ` : "";
+        return `<div class="log-item"><div class="log-item-head"><span>${sourceTag}${esc(transition)}${entry.next_follow_at ? ` · 回访 ${esc(entry.next_follow_at)}` : ""}</span><span>${esc(fmtDateTime(entry.created_at))}</span></div>${entry.content ? `<div class="log-item-body">${esc(entry.content)}</div>` : ""}</div>`;
       }).join("")}</div>`
       : "";
 
@@ -585,7 +622,15 @@
       </div>
     </div>`;
 
-    $("#drawerContent").innerHTML = `<div class="drawer-head">${avatarHtml(lead.nickname)}<div class="who"><h2>${esc(lead.nickname)}</h2><div class="sub">${modeTag}${creatorTag}${noiseTag}<span>${esc(lead.region || "地域未知")}</span><span>·</span><span class="mono" title="${esc(lead.platform_user_id || "")}">${esc(lead.platform_user_id ? `ID ${lead.platform_user_id.slice(0, 18)}${lead.platform_user_id.length > 18 ? "…" : ""}` : "由昵称与属地识别")}</span></div></div>${navHtml}<button class="icon-btn" type="button" id="btnCloseDrawer" aria-label="关闭">${icon("x")}</button></div>
+    const regionSummaryParts = [`IP ${lead.ip_location || "未知"}`];
+    if (lead.mentioned_region) regionSummaryParts.push(`提及 ${lead.mentioned_region}`);
+    if (lead.college_region) regionSummaryParts.push(`院校 ${lead.college_region}`);
+    const regionSummary = regionSummaryParts.join(" · ");
+    const footDeleteBtn = lead.is_deleted
+      ? `<button class="btn soft sm" type="button" id="btnRestoreLead">${icon("refresh")}恢复线索</button>`
+      : `<button class="btn danger sm" type="button" id="btnDeleteLead">${icon("trash")}移入回收站</button>`;
+
+    $("#drawerContent").innerHTML = `<div class="drawer-head">${avatarHtml(lead.nickname)}<div class="who"><h2>${esc(lead.nickname)}</h2><div class="sub">${modeTag}${creatorTag}${noiseTag}<span>${esc(regionSummary)}</span><span>·</span><span class="mono" title="${esc(lead.platform_user_id || "")}">${esc(lead.platform_user_id ? `ID ${lead.platform_user_id.slice(0, 18)}${lead.platform_user_id.length > 18 ? "…" : ""}` : "无稳定平台 ID")}</span></div></div>${navHtml}<button class="icon-btn" type="button" id="btnCloseDrawer" aria-label="关闭">${icon("x")}</button></div>
       <div class="drawer-body">
         <div class="drawer-section"><div class="score-summary-row"><div class="score-stat"><b>${lead.score}</b><small>意向分</small></div><div class="summary-main"><div class="line"><span class="grade-pill grade-${lead.grade}">${lead.grade} · ${GRADE[lead.grade]?.label || ""}</span><span class="soft-pill" style="background:var(--neutral-soft);color:var(--muted)">${lead.evidences?.length || 0} 条评论证据</span></div><div class="meta-text">${esc(summaryText)}</div></div></div><div class="signal-list">${signalsHtml}</div>${creatorOverrideHtml}</div>
         ${classifyCard}
@@ -604,18 +649,19 @@
             </div>
           </div>
           <div class="field" style="margin-top:10px"><label for="drawerNote">跟进备注</label><textarea id="drawerNote" maxlength="1000" placeholder="例如：已私信发送公办院校对比表，约明天回访…">${esc(lead.note || "")}</textarea></div>
-          <div class="follow-actions"><button class="btn primary sm" type="button" id="btnSaveFollow">${icon("check")}保存跟进</button><span class="muted" style="font-size:11.5px">首次发现 ${esc(fmtDateTime(lead.first_seen))} · 快捷键 J / K</span></div>
+          <div class="follow-actions"><button class="btn primary sm" type="button" id="btnSaveFollow">${icon("check")}保存跟进</button><span class="muted" style="font-size:11.5px">首次发现 ${esc(fmtDateTime(lead.first_seen))} · 最近采集 ${esc(fmtDateTime(lead.last_collected_at || lead.last_seen))} · 真实活跃 ${esc(lead.last_active_at ? fmtDateTime(lead.last_active_at) : "未知")}</span></div>
           ${followLogsHtml}
         </div>
         <div class="drawer-section"><h3>公开评论证据 · ${lead.evidences?.length || 0} 条</h3><div class="timeline">${evidenceHtml}</div></div>
       </div>
-      <div class="drawer-foot"><div class="left">${profileLink}${videoBtn}</div><button class="btn danger sm" type="button" id="btnDeleteLead">${icon("trash")}删除线索</button></div>`;
+      <div class="drawer-foot"><div class="left">${profileLink}${videoBtn}</div>${footDeleteBtn}</div>`;
 
     $("#btnCloseDrawer").addEventListener("click", closeDrawer);
     if ($("#btnPrevLead")) $("#btnPrevLead").addEventListener("click", () => navigateDrawer(-1));
     if ($("#btnNextLead")) $("#btnNextLead").addEventListener("click", () => navigateDrawer(1));
     $("#btnSaveFollow").addEventListener("click", saveFollow);
-    $("#btnDeleteLead").addEventListener("click", deleteCurrentLead);
+    if ($("#btnDeleteLead")) $("#btnDeleteLead").addEventListener("click", deleteCurrentLead);
+    if ($("#btnRestoreLead")) $("#btnRestoreLead").addEventListener("click", () => restoreLeadsFromUi([lead.id], true));
     $("#btnToggleManualContact").addEventListener("click", () => {
       state.manualContactOpen = !state.manualContactOpen;
       $("#manualContactForm").classList.toggle("hidden", !state.manualContactOpen);
@@ -695,9 +741,18 @@
     if (!state.currentLead) return;
     const lead = state.currentLead;
     confirmDialog({
-      title: "删除这条线索？", message: `将删除「${esc(lead.nickname)}」及其 ${lead.evidences?.length || 0} 条评论证据，操作不可恢复。`, confirmText: "删除线索", danger: true,
-      onConfirm: async () => { await api(`/api/leads/${lead.id}`, { method: "DELETE" }); closeDrawer(); await Promise.all([loadOverview(), loadLeads(state.leads.page)]); toast("线索已删除"); },
+      title: "将线索移入回收站？", message: `将把「${esc(lead.nickname)}」移入回收站，可在回收站中随时恢复。`, confirmText: "移入回收站", danger: true,
+      onConfirm: async () => { await api(`/api/leads/${lead.id}`, { method: "DELETE" }); closeDrawer(); await Promise.all([loadOverview(), loadLeads(state.leads.page)]); toast("线索已移入回收站"); },
     });
+  }
+  async function restoreLeadsFromUi(ids, closeAfter = false) {
+    if (!ids.length) return;
+    try {
+      const data = await api("/api/leads/restore", { method: "POST", body: { ids } });
+      if (closeAfter) closeDrawer();
+      toast(`已从回收站恢复 ${data.affected} 条线索`);
+      await Promise.all([loadOverview(), loadLeads(state.leads.page)]);
+    } catch (error) { showError(error); }
   }
 
   // ---------- 关键词库 ----------
@@ -765,20 +820,30 @@
     $("#taskCountText").textContent = `${tasks.length} 个任务`;
     if (!tasks.length) { $("#taskList").innerHTML = `<div class="card empty-compact">还没有采集任务。选择关键词后点击上方“开始演示采集”，先看看完整流程。</div>`; return; }
     $("#taskList").innerHTML = tasks.map((task) => {
-      const stats = task.stats || {}, active = TASK_ACTIVE.has(task.status);
-      const progress = Math.max(0, Math.min(100, Number(stats.progress || (task.status === "completed" ? 100 : 0))));
+      const stats = task.stats || {}, active = isTaskActive(task);
+      const progress = Math.max(0, Math.min(100, Number(stats.progress || (["completed", "partial_success", "no_results", "all_filtered"].includes(task.status) ? 100 : 0))));
       const duration = task.started_at ? fmtDuration(task.started_at, task.finished_at) : "";
       const keywordChips = (task.keywords || []).slice(0, 8).map((keyword) => `<span class="kw-chip">${esc(keyword)}</span>`).join("") + ((task.keywords || []).length > 8 ? `<span class="reason">+${task.keywords.length - 8}</span>` : "");
       const message = stats.message || (task.status === "queued" ? "等待启动采集进程…" : "");
       const current = stats.current_keyword && active ? ` · 当前词：${esc(stats.current_keyword)}` : "";
+      const failureReason = task.failure_reason || task.error || "";
+      const failedItems = task.failed_items || [];
+      const canRetryFailed = !active && (failedItems.length > 0 || ["partial_success", "failed", "login_expired", "waiting_verification", "interrupted"].includes(task.status));
+      const videosAttempted = Number(stats.videos_attempted ?? 0);
+      const videosSucceeded = Number(stats.videos_succeeded ?? stats.scanned_videos ?? 0);
+      const videosFailed = Number(stats.videos_failed ?? 0);
+      const videoStatChip = videosAttempted > 0
+        ? `<span class="stat-chip">视频成功 <b>${videosSucceeded}</b>/${videosAttempted}</span>`
+        : `<span class="stat-chip">视频 <b>${stats.scanned_videos || 0}</b></span>`;
       const extraStats = [
+        videosFailed > 0 ? `<span class="stat-chip" style="background:#fff1ee;color:#a8524a">视频失败 <b>${videosFailed}</b></span>` : "",
         Number(stats.skipped_videos_region || 0) > 0 ? `<span class="stat-chip">跳过外省视频 <b>${stats.skipped_videos_region}</b></span>` : "",
         Number(stats.skipped_videos_dup || 0) > 0 ? `<span class="stat-chip">跳过重复视频 <b>${stats.skipped_videos_dup}</b></span>` : "",
         Number(stats.replies_expanded || 0) > 0 ? `<span class="stat-chip">展开回复 <b>${stats.replies_expanded}</b></span>` : "",
       ].join("");
-      return `<div class="card task-item ${task.status}"><div class="task-head"><div style="min-width:0"><div class="task-title"><strong>${esc(task.name)}</strong><span class="status-badge ts-${task.status}">${TASK_STATUS[task.status] || task.status}</span><span class="mode-badge ${task.mode}">${task.mode === "demo" ? "演示采集" : "真实采集"}</span></div><div class="task-meta"><span>#${task.id}</span><span class="sep">·</span><span>${esc(fmtDateTime(task.created_at))}</span><span class="sep">·</span><span>${(task.keywords || []).length} 个关键词</span>${duration ? `<span class="sep">·</span><span>耗时 ${esc(duration)}</span>` : ""}</div></div></div>
-        <div class="task-body"><div class="progress-line"><div class="progress-track"><span class="progress-fill" style="width:${progress}%"></span></div><span class="progress-pct">${progress}%</span></div><div class="task-message">${esc(message)}${current}</div><div class="task-stats"><span class="stat-chip">视频 <b>${stats.scanned_videos || 0}</b></span><span class="stat-chip">评论 <b>${stats.comments_seen || 0}</b></span><span class="stat-chip">新线索 <b>${stats.new_leads || 0}</b></span><span class="stat-chip">更新线索 <b>${stats.updated_leads || 0}</b></span><span class="stat-chip">新证据 <b>${stats.new_evidence || 0}</b></span><span class="stat-chip">跳过重复 <b>${stats.skipped || 0}</b></span>${extraStats}${Number(stats.errors || 0) > 0 ? `<span class="stat-chip" style="background:#fff1ee;color:#a8524a">异常 <b>${stats.errors}</b></span>` : ""}</div>${Number(stats.filtered_region || 0) > 0 ? `<div class="task-message" style="color:#98620d">IP 属地筛选：已跳过 <b>${stats.filtered_region}</b> 条外省或无属地的评论</div>` : ""}${task.error ? `<div class="task-error">${esc(task.error)}</div>` : ""}<div class="task-keywords">${keywordChips}</div></div>
-        <div class="task-actions"><button class="btn soft xs" type="button" data-task-log="${task.id}">${icon("terminal")}运行日志</button>${active ? `<button class="btn danger xs" type="button" data-task-stop="${task.id}">${icon("stop")}停止任务</button>` : ""}${!active ? `<button class="btn ghost xs" type="button" data-task-restart="${task.id}">${icon("refresh")}重新运行</button>` : ""}<span class="spacer"></span>${!active ? `<button class="btn text xs" type="button" data-task-delete="${task.id}" style="color:var(--muted)">${icon("trash")}删除记录</button>` : ""}</div></div>`;
+      return `<div class="card task-item ${task.status}"><div class="task-head"><div style="min-width:0"><div class="task-title"><strong>${esc(task.name)}</strong><span class="status-badge ts-${task.status}">${TASK_STATUS[task.status] || task.status}</span><span class="mode-badge ${task.mode}">${task.mode === "demo" ? "演示采集" : "真实采集"}</span></div><div class="task-meta"><span>#${task.id}</span>${task.parent_task_id ? `<span class="sep">·</span><span>重试自 #${task.parent_task_id}</span>` : ""}<span class="sep">·</span><span>${esc(fmtDateTime(task.created_at))}</span><span class="sep">·</span><span>${(task.keywords || []).length} 个关键词</span>${duration ? `<span class="sep">·</span><span>耗时 ${esc(duration)}</span>` : ""}</div></div></div>
+        <div class="task-body"><div class="progress-line"><div class="progress-track"><span class="progress-fill" style="width:${progress}%"></span></div><span class="progress-pct">${progress}%</span></div><div class="task-message">${esc(message)}${current}</div><div class="task-stats">${videoStatChip}<span class="stat-chip">评论 <b>${stats.comments_seen || 0}</b></span><span class="stat-chip">新线索 <b>${stats.new_leads || 0}</b></span><span class="stat-chip">更新线索 <b>${stats.updated_leads || 0}</b></span><span class="stat-chip">新证据 <b>${stats.new_evidence || 0}</b></span><span class="stat-chip">跳过重复 <b>${stats.skipped || 0}</b></span>${extraStats}${Number(stats.errors || 0) > 0 ? `<span class="stat-chip" style="background:#fff1ee;color:#a8524a">失败项 <b>${Math.max(Number(stats.errors || 0), failedItems.length)}</b></span>` : ""}</div>${Number(stats.filtered_region || 0) > 0 ? `<div class="task-message" style="color:#98620d">IP 属地筛选：已跳过 <b>${stats.filtered_region}</b> 条外省或无属地的评论</div>` : ""}${failureReason ? `<div class="task-error">${esc(failureReason)}</div>` : ""}<div class="task-keywords">${keywordChips}</div></div>
+        <div class="task-actions"><button class="btn soft xs" type="button" data-task-log="${task.id}">${icon("terminal")}运行日志</button>${active ? `<button class="btn danger xs" type="button" data-task-stop="${task.id}">${icon("stop")}停止任务</button>` : ""}${canRetryFailed ? `<button class="btn soft xs" type="button" data-task-retry-failed="${task.id}">${icon("refresh")}重试失败部分</button>` : ""}${!active ? `<button class="btn ghost xs" type="button" data-task-restart="${task.id}">${icon("refresh")}全部重跑</button>` : ""}<span class="spacer"></span>${!active ? `<button class="btn text xs" type="button" data-task-delete="${task.id}" style="color:var(--muted)">${icon("trash")}删除记录</button>` : ""}</div></div>`;
     }).join("");
   }
   function scheduleTaskPoll() {
@@ -793,7 +858,7 @@
         state.tasks = data.items || [];
         if (state.view === "tasks") renderTasks();
         await loadOverview();
-        const stillActive = state.tasks.some((task) => TASK_ACTIVE.has(task.status));
+        const stillActive = state.tasks.some((task) => isTaskActive(task));
         $("#navLiveDot").classList.toggle("hidden", !stillActive);
         if (!stillActive && state.hadActiveTask) {
           state.hadActiveTask = false;
@@ -1000,19 +1065,38 @@
   }
   async function cleanupExpiredFromUi() {
     try {
-      const preview = await api("/api/leads/cleanup-preview", { method: "POST", body: {} });
+      const includeUnknown = Boolean($("#chkCleanupIncludeUnknown") && $("#chkCleanupIncludeUnknown").checked);
+      const preview = await api("/api/leads/cleanup-preview", {
+        method: "POST",
+        body: { include_unknown_active: includeUnknown },
+      });
       if (!preview.count) {
-        toast(`当前没有超过 ${preview.keep_days} 天且符合清理条件的 C 类未跟进线索`, "warn");
+        const notes = [];
+        if (preview.protected_count) notes.push(`已保护 ${preview.protected_count} 条有跟进/回访/备注/联系方式的线索`);
+        if (preview.unknown_active_skipped_count) notes.push(`另有 ${preview.unknown_active_skipped_count} 条活跃时间未知线索默认受保护`);
+        const suffix = notes.length ? `（${notes.join("；")}）` : "";
+        toast(`当前没有超过 ${preview.keep_days} 天且符合清理条件的 C 类线索${suffix}`, "warn");
         return;
       }
+      const sampleText = (preview.sample || []).slice(0, 5)
+        .map((item) => `· ${esc(item.nickname)}（${esc(item.ip_location || "IP未知")} · ${esc(item.cleanup_basis_label || "按真实活跃时间")}）`)
+        .join("<br>");
+      const basisLine = `清理依据：按真实活跃时间 <b>${preview.by_active_time_count || 0}</b> 条`
+        + (includeUnknown ? `，按最近采集时间（活跃时间未知）<b>${preview.by_collected_time_count || 0}</b> 条` : "")
+        + (preview.unknown_active_skipped_count ? `；另有 <b>${preview.unknown_active_skipped_count}</b> 条活跃时间未知线索默认受保护` : "");
       confirmDialog({
-        title: `清理 ${preview.count} 条过期低意向线索？`,
-        message: `将清理超过 ${preview.keep_days} 天未活跃、等级为 C、状态为待跟进/无效、且无备注与联系方式的真实线索（共 ${preview.count} 条）。高意向或已备注线索不会被删除。`,
-        confirmText: "确认清理",
+        title: `将 ${preview.count} 条过期低意向线索移入回收站？`,
+        message: `将把符合清理条件、无跟进历史/回访计划/备注/联系方式的 C 类真实线索移入回收站（共 ${preview.count} 条，可在回收站恢复）。<br>${basisLine}`
+          + (preview.protected_count ? `<br>已自动保护 <b>${preview.protected_count}</b> 条包含跟进历史、回访计划、备注或联系方式的线索。` : "")
+          + (sampleText ? `<br><br><small>${sampleText}</small>` : ""),
+        confirmText: "移入回收站",
         danger: true,
         onConfirm: async () => {
-          const result = await api("/api/leads/cleanup", { method: "POST", body: {} });
-          toast(`已清理 ${result.deleted} 条过期低意向线索`);
+          const result = await api("/api/leads/cleanup", {
+            method: "POST",
+            body: { include_unknown_active: includeUnknown },
+          });
+          toast(`已将 ${result.moved_to_trash ?? result.deleted} 条过期低意向线索移入回收站`);
           await Promise.all([loadOverview(), loadKeywords()]);
           fillSettingsForm();
         },
@@ -1165,6 +1249,8 @@
     $("#btnExportExcel").addEventListener("click", exportExcelFiltered);
 
     $("#leadTableBody").addEventListener("click", (event) => {
+      const restoreBtn = event.target.closest("[data-restore-lead]");
+      if (restoreBtn) { restoreLeadsFromUi([Number(restoreBtn.dataset.restoreLead)]); return; }
       const openBtn = event.target.closest("[data-open-lead]");
       if (openBtn) { openLead(Number(openBtn.dataset.openLead)); return; }
       const checkbox = event.target.closest(".lead-check");
@@ -1183,11 +1269,26 @@
       try { const data = await api("/api/leads/bulk", { method: "POST", body: { ids, action: "status", value: $("#bulkStatus").value } }); toast(`已更新 ${data.affected} 条线索的跟进状态`); await Promise.all([loadLeads(state.leads.page), loadOverview()]); }
       catch (error) { showError(error); }
     });
+    if ($("#btnBulkRestore")) {
+      $("#btnBulkRestore").addEventListener("click", () => {
+        const ids = Array.from(state.leads.selected); if (!ids.length) return;
+        restoreLeadsFromUi(ids);
+      });
+    }
     $("#btnBulkDelete").addEventListener("click", () => {
       const ids = Array.from(state.leads.selected); if (!ids.length) return;
-      confirmDialog({ title: `删除选中的 ${ids.length} 条线索？`, message: "所选线索及其全部评论证据会被永久删除，操作不可恢复。", confirmText: "删除线索", danger: true, onConfirm: async () => {
-        const data = await api("/api/leads/bulk", { method: "POST", body: { ids, action: "delete" } }); toast(`已删除 ${data.affected} 条线索`); await Promise.all([loadLeads(1), loadOverview()]);
-      } });
+      const isTrash = state.filters.deleted === "1";
+      confirmDialog({
+        title: isTrash ? `彻底删除选中的 ${ids.length} 条回收站线索？` : `将选中的 ${ids.length} 条线索移入回收站？`,
+        message: isTrash ? "彻底删除后无法恢复，请确认不再需要这些线索。" : "所选线索将移入回收站，可随时在回收站中恢复。",
+        confirmText: isTrash ? "彻底删除" : "移入回收站",
+        danger: true,
+        onConfirm: async () => {
+          const data = await api("/api/leads/bulk", { method: "POST", body: { ids, action: isTrash ? "purge" : "delete" } });
+          toast(isTrash ? `已彻底删除 ${data.affected} 条线索` : `已将 ${data.affected} 条线索移入回收站`);
+          await Promise.all([loadLeads(1), loadOverview()]);
+        },
+      });
     });
     $("#btnEmptyReset").addEventListener("click", resetLeadFilters);
     $("#btnEmptySeed").addEventListener("click", () => seedDemoFromUi(false));
@@ -1245,6 +1346,8 @@
       const logBtn = event.target.closest("[data-task-log]"); if (logBtn) { openTaskLog(Number(logBtn.dataset.taskLog)); return; }
       const stopBtn = event.target.closest("[data-task-stop]");
       if (stopBtn) { const id = Number(stopBtn.dataset.taskStop); stopBtn.disabled = true; try { await api(`/api/tasks/${id}/stop`, { method: "POST", body: {} }); toast("任务已停止"); await Promise.all([loadTasks(), loadOverview()]); } catch (error) { showError(error); } scheduleTaskPoll(); return; }
+      const retryFailedBtn = event.target.closest("[data-task-retry-failed]");
+      if (retryFailedBtn) { const id = Number(retryFailedBtn.dataset.taskRetryFailed); try { const res = await api(`/api/tasks/${id}/retry-failed`, { method: "POST", body: {} }); state.hadActiveTask = true; toast(`已创建重试任务 #${res.task.id}`); await Promise.all([loadTasks(), loadOverview()]); } catch (error) { showError(error); } scheduleTaskPoll(); return; }
       const restartBtn = event.target.closest("[data-task-restart]");
       if (restartBtn) { const id = Number(restartBtn.dataset.taskRestart); try { await api(`/api/tasks/${id}/restart`, { method: "POST", body: {} }); state.hadActiveTask = true; toast("任务已重新进入队列"); await Promise.all([loadTasks(), loadOverview()]); } catch (error) { showError(error); } scheduleTaskPoll(); return; }
       const deleteBtn = event.target.closest("[data-task-delete]");

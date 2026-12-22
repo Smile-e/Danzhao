@@ -196,6 +196,7 @@
               <button class="quick-tab" type="button" data-quick="target_year"><span id="quickYearLabel">2027届</span></button>
               <button class="quick-tab" type="button" data-quick="contact">留有联系 <span class="q-badge" id="quickContactCount">0</span></button>
               <button class="quick-tab" type="button" data-quick="due_follow">待回访 <span class="q-badge" id="quickDueCount">0</span></button>
+              <button class="quick-tab" type="button" data-quick="trash">回收站 <span class="q-badge" id="quickTrashCount">0</span></button>
             </div>
             <div class="quick-right">
               <label class="clean-toggle" title="过滤纯数字/表情水评和疑似机构/创作者账号">
@@ -270,7 +271,8 @@
               <option value="contacted">批量标记：已联系</option><option value="following">批量标记：跟进中</option><option value="converted">批量标记：已转化</option><option value="invalid">批量标记：无效</option><option value="new">批量标记：待跟进</option>
             </select>
             <button class="btn soft xs" type="button" id="btnBulkApply">应用状态</button>
-            <button class="btn danger xs" type="button" id="btnBulkDelete"><svg aria-hidden="true"><use href="#i-trash"></use></svg>删除</button>
+            <button class="btn soft xs hidden" type="button" id="btnBulkRestore"><svg aria-hidden="true"><use href="#i-refresh"></use></svg>恢复线索</button>
+            <button class="btn danger xs" type="button" id="btnBulkDelete"><svg aria-hidden="true"><use href="#i-trash"></use></svg><span id="btnBulkDeleteText">移入回收站</span></button>
           </div>
           <div id="leadTableWrap">
             <div class="table-wrap">
@@ -496,6 +498,10 @@
                 <button class="btn ghost block" type="button" id="btnExportAll"><svg aria-hidden="true"><use href="#i-download"></use></svg>导出全部线索 CSV</button>
                 <button class="btn soft block" type="button" id="btnRescoreAll"><svg aria-hidden="true"><use href="#i-sparkles"></use></svg>重新计算全部评分与分类</button>
                 <button class="btn ghost block" type="button" id="btnCleanupExpired"><svg aria-hidden="true"><use href="#i-trash"></use></svg>清理过期低意向线索（按保留天数）</button>
+                <label class="clean-toggle" style="font-size:12px;margin-top:-2px" title="默认仅清理真实活跃时间明确超期的线索；勾选后才会对活跃时间未知的线索按最近采集时间清理">
+                  <input type="checkbox" id="chkCleanupIncludeUnknown">
+                  <span>按采集时间包含“活跃时间未知”线索（默认关闭）</span>
+                </label>
                 <button class="btn ghost block" type="button" id="btnSeedDemo"><svg aria-hidden="true"><use href="#i-refresh"></use></svg>重新载入演示数据</button>
                 <button class="btn danger block" type="button" id="btnClearDemo"><svg aria-hidden="true"><use href="#i-trash"></use></svg>清空演示数据</button>
               </div>

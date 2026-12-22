@@ -21,6 +21,7 @@ from .scoring import (
     generate_scripts,
     looks_like_creator,
     merge_contacts,
+    normalize_ip_location,
     pick_best_evidence,
     region_matches_province,
     score_lead,
@@ -31,7 +32,32 @@ from .xlsx import XlsxBuilder
 VALID_STATUSES = ["new", "contacted", "following", "converted", "invalid"]
 VALID_MODES = ["real", "demo"]
 VALID_TASK_MODES = ["real", "demo"]
-TERMINAL_TASK_STATUSES = ["completed", "failed", "stopped"]
+ACTIVE_TASK_STATUSES = ("queued", "running", "stopping")
+TERMINAL_TASK_STATUSES = [
+    "completed",
+    "partial_success",
+    "no_results",
+    "all_filtered",
+    "login_expired",
+    "waiting_verification",
+    "failed",
+    "interrupted",
+    "stopped",
+]
+TASK_STATUS_LABELS = {
+    "queued": "排队中",
+    "running": "采集中",
+    "stopping": "停止中",
+    "waiting_verification": "等待验证",
+    "completed": "成功",
+    "partial_success": "部分成功",
+    "no_results": "无搜索结果",
+    "all_filtered": "全部被过滤",
+    "login_expired": "登录失效",
+    "failed": "采集失败",
+    "interrupted": "已中断",
+    "stopped": "已停止",
+}
 VALID_SORT_TYPES = ("0", "1", "2")
 VALID_PUBLISH_TIMES = ("0", "1", "7", "180")
 NEED_ORDER = [label for label, _ in NEED_PATTERNS] + ["意向表达", "其他"]
@@ -97,6 +123,36 @@ def _clean_manual_contact(raw: Any) -> Dict[str, List[str]]:
     return result
 
 
+def _parse_timestamp(value: Any) -> str:
+    """把 Unix 秒/毫秒时间戳或 ISO 字符串规范化为 UTC ISO 8601 字符串。"""
+    if value is None or value == "":
+        return ""
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        if ts > 1e12:
+            ts /= 1000.0
+        if 946684800 <= ts <= 4102444800:  # 2000-01-01 ~ 2100-01-01
+            return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds")
+        return ""
+    raw = str(value).strip()
+    if not raw:
+        return ""
+    if re.fullmatch(r"\d{10,13}", raw):
+        ts = float(raw)
+        if ts > 1e12:
+            ts /= 1000.0
+        if 946684800 <= ts <= 4102444800:
+            return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds")
+        return ""
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).isoformat(timespec="seconds")
+    except ValueError:
+        return ""
+
+
 def _normalize_record(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not isinstance(record, dict):
         return None
@@ -110,22 +166,43 @@ def _normalize_record(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     data_mode = _clean_text(record.get("data_mode") or "real", 10)
     if data_mode not in VALID_MODES:
         data_mode = "real"
-    author_id = _clean_text(
-        record.get("author_id") or record.get("sec_uid") or record.get("uid") or record.get("platform_user_id"), 160
-    )
+    # 优先使用稳定平台用户 ID：sec_uid > uid > platform_user_id > author_id > 主页链接中的 /user/<id>
+    sec_uid_val = _clean_text(record.get("sec_uid"), 160)
+    uid_val = _clean_text(record.get("uid"), 160)
+    puid_val = _clean_text(record.get("platform_user_id"), 160)
+    aid_val = _clean_text(record.get("author_id"), 160)
+    author_id = sec_uid_val or uid_val or puid_val or aid_val
     profile_url = _clean_text(record.get("profile_url") or record.get("author_url"), 500)
-    if not author_id and "/user/" in profile_url:
-        author_id = profile_url.split("/user/", 1)[1].split("?", 1)[0].strip("/")
-    region = _clean_text(record.get("author_region") or record.get("ip_label") or record.get("region"), 40)
-    if not author_id:
-        unique_key = "name:" + _fingerprint([nickname, region])[:20]
-    else:
-        unique_key = author_id
+    url_uid = ""
+    if "/user/" in profile_url:
+        url_uid = profile_url.split("/user/", 1)[1].split("?", 1)[0].strip("/")
+    if not author_id and url_uid:
+        author_id = url_uid
+    alt_user_ids = list(dict.fromkeys(
+        val for val in (sec_uid_val, uid_val, puid_val, aid_val, url_uid) if val
+    ))
+    raw_region = _clean_text(record.get("ip_location") or record.get("author_region") or record.get("ip_label") or record.get("region"), 40)
+    ip_location = normalize_ip_location(raw_region)
     video_id = _clean_text(record.get("video_id") or record.get("aweme_id"), 80)
     video_url = _clean_text(record.get("video_url"), 500)
     if not video_url and video_id and data_mode != "demo":
         video_url = f"https://www.douyin.com/video/{video_id}"
-    captured_at = _clean_text(record.get("captured_at"), 40) or _now()
+    raw_cid = _clean_text(
+        record.get("platform_comment_id") or record.get("comment_id") or record.get("cid") or record.get("_comment_id"),
+        100,
+    )
+    platform_comment_id = "" if raw_cid.startswith("text:") else raw_cid
+    if author_id:
+        unique_key = author_id
+    elif profile_url:
+        unique_key = "url:" + _fingerprint([profile_url])[:20]
+    else:
+        # 缺失稳定用户 ID 与主页链接时，禁止按同名+属地误合并不同用户
+        unique_key = "anon:" + _fingerprint([nickname, ip_location, video_id, platform_comment_id or text])[:20]
+    captured_at = _parse_timestamp(record.get("captured_at")) or _now()
+    comment_published_at = _parse_timestamp(
+        record.get("comment_published_at") or record.get("published_at") or record.get("create_time")
+    )
     try:
         like_count = max(0, int(record.get("like_count") or 0))
     except (TypeError, ValueError):
@@ -137,15 +214,21 @@ def _normalize_record(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         for key, value in record.items()
         if key in ("source", "task_id", "reply_to", "video_id", "keyword", "is_creator", "source_url")
     }
+    if platform_comment_id:
+        fingerprint = _fingerprint([platform, data_mode, "cid", platform_comment_id])
+    else:
+        fingerprint = _fingerprint([platform, data_mode, unique_key, video_id, text])
     return {
         "platform": platform,
         "data_mode": data_mode,
         "unique_key": unique_key,
         "platform_user_id": author_id,
+        "alt_user_ids": alt_user_ids,
+        "platform_comment_id": platform_comment_id,
         "nickname": nickname,
         "avatar_url": _clean_text(record.get("avatar_url"), 500),
         "profile_url": profile_url,
-        "author_region": region,
+        "author_region": ip_location,
         "source_keyword": _clean_text(record.get("keyword") or record.get("source_keyword"), 80),
         "video_id": video_id,
         "video_url": video_url,
@@ -153,16 +236,17 @@ def _normalize_record(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "text": text,
         "like_count": like_count,
         "captured_at": captured_at,
+        "comment_published_at": comment_published_at,
         "is_creator": is_creator,
         "raw_json": _dumps(raw)[:4000],
-        "fingerprint": _fingerprint([platform, data_mode, unique_key, video_id, text]),
+        "fingerprint": fingerprint,
     }
 
 
 def _fetch_evidences(conn: sqlite3.Connection, lead_id: int) -> List[Dict[str, Any]]:
     return [dict(row) for row in conn.execute(
-        "SELECT e.id, e.lead_id, e.text, e.author_region, e.keyword, "
-        "e.video_title, e.video_url, e.captured_at, e.like_count, e.raw_json, l.nickname "
+        "SELECT e.id, e.lead_id, e.platform_comment_id, e.text, e.author_region, e.keyword, "
+        "e.video_title, e.video_url, e.comment_published_at, e.captured_at, e.like_count, e.raw_json, l.nickname "
         "FROM evidences e JOIN leads l ON l.id = e.lead_id WHERE e.lead_id = ? ORDER BY e.id",
         (lead_id,),
     )]
@@ -189,16 +273,30 @@ def _rescore_lead(conn: sqlite3.Connection, lead_id: int, settings: Dict[str, An
     tags = list(result.get("tags") or [])
     if has_contact and "留联系方式" not in tags:
         tags.append("留联系方式")
-    region = result["region"] or lead["region"]
+    ip_location = result.get("ip_location") or normalize_ip_location(lead["ip_location"] or "")
+    mentioned_region = result.get("mentioned_region") or ""
+    college_region = result.get("college_region") or ""
+    # region 严格保持与真实 IP 属地一致，不再被评论提及地域覆盖
+    region = ip_location
     best_ev = pick_best_evidence(evidences, settings)
     summary_text = str(best_ev.get("text") or "") if best_ev else ""
     summary_video_url = str(best_ev.get("video_url") or "") if best_ev else ""
 
+    published_times = [str(ev.get("comment_published_at") or "") for ev in evidences if ev.get("comment_published_at")]
+    captured_times = [str(ev.get("captured_at") or "") for ev in evidences if ev.get("captured_at")]
+    collected_candidates = [t for t in [str(lead["last_collected_at"] or ""), *captured_times] if t]
+    last_collected_at = max(collected_candidates) if collected_candidates else str(lead["last_seen"] or "")
+    # 真实活跃时间仅来源于证据真实发布时间，缺失时保留为空，严禁回退为采集时间
+    last_active_at = max(published_times) if published_times else ""
+    seen_candidates = [t for t in [str(lead["last_seen"] or ""), last_collected_at] if t]
+    last_seen = max(seen_candidates) if seen_candidates else str(lead["last_seen"] or "")
+
     conn.execute(
         "UPDATE leads SET score = ?, grade = ?, contact_json = ?, has_contact = ?, "
         "signals_json = ?, persona = ?, need_type = ?, year_tag = ?, tags_json = ?, "
-        "region = ?, is_creator = ?, is_noise = ?, summary_text = ?, summary_video_url = ?, "
-        "updated_at = ? WHERE id = ?",
+        "region = ?, ip_location = ?, mentioned_region = ?, college_region = ?, "
+        "is_creator = ?, is_noise = ?, summary_text = ?, summary_video_url = ?, "
+        "last_collected_at = ?, last_active_at = ?, last_seen = ?, updated_at = ? WHERE id = ?",
         (
             result["score"],
             result["grade"],
@@ -210,14 +308,107 @@ def _rescore_lead(conn: sqlite3.Connection, lead_id: int, settings: Dict[str, An
             result.get("year_tag") or "未提及",
             _dumps(tags),
             region,
+            ip_location,
+            mentioned_region,
+            college_region,
             1 if effective_creator else 0,
             1 if result.get("is_noise") else 0,
             summary_text,
             summary_video_url,
+            last_collected_at,
+            last_active_at,
+            last_seen,
             _now(),
             lead_id,
         ),
     )
+
+
+def _parse_iso_dt(value: Any) -> Optional[datetime]:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _evidence_temporal_compatible(existing: sqlite3.Row, item: Dict[str, Any]) -> bool:
+    """校验新旧评论的时间逻辑兼容性：
+    1) 新评论真实发布时间明显晚于历史证据采集时间（允许 5 分钟时钟偏差）→ 不得合并；
+    2) 历史证据已有真实发布时间且与新评论发布时间冲突（偏差超过 60 秒）→ 不得合并。
+    """
+    inc_pub = _parse_iso_dt(item.get("comment_published_at"))
+    if inc_pub is None:
+        return True
+    ev_cap = _parse_iso_dt(existing["captured_at"])
+    if ev_cap is not None and inc_pub > ev_cap + timedelta(minutes=5):
+        return False
+    ev_pub = _parse_iso_dt(existing["comment_published_at"])
+    if ev_pub is not None and abs((inc_pub - ev_pub).total_seconds()) > 60:
+        return False
+    return True
+
+
+def _find_legacy_evidence_match(conn: sqlite3.Connection, item: Dict[str, Any]) -> Optional[sqlite3.Row]:
+    """兼容历史无 platform_comment_id 证据与新带 ID 评论的去重匹配。
+    仅在用户身份稳定、视频 ID 明确、候选唯一且通过时间逻辑校验时匹配；存在任何歧义或时间冲突时返回 None。
+    """
+    has_stable_user = bool(item["platform_user_id"]) or str(item["unique_key"]).startswith("url:")
+    if not has_stable_user or not item["video_id"]:
+        return None
+    id_candidates = [
+        val for val in dict.fromkeys([
+            item["unique_key"],
+            item["platform_user_id"],
+            *item.get("alt_user_ids", []),
+        ])
+        if val and not val.startswith("anon:") and not val.startswith("name:")
+    ]
+    user_clauses: List[str] = []
+    user_params: List[Any] = []
+    if id_candidates:
+        marks = ",".join("?" for _ in id_candidates)
+        user_clauses.append(f"l.unique_key IN ({marks})")
+        user_params.extend(id_candidates)
+        user_clauses.append(f"l.platform_user_id IN ({marks})")
+        user_params.extend(id_candidates)
+    if item["profile_url"]:
+        user_clauses.append("l.profile_url = ?")
+        user_params.append(item["profile_url"])
+    if not user_clauses:
+        return None
+    user_sql = "(" + " OR ".join(user_clauses) + ")"
+
+    if item["platform_comment_id"]:
+        # 新采集带原始评论 ID：仅匹配同一稳定用户、同一视频、同一正文且历史无原始 ID 的证据
+        rows = conn.execute(
+            "SELECT e.id, e.lead_id, e.platform_comment_id, e.comment_published_at, e.captured_at, l.deleted_at "
+            "FROM evidences e JOIN leads l ON l.id = e.lead_id "
+            f"WHERE e.platform = ? AND l.data_mode = ? AND {user_sql} "
+            "AND e.platform_comment_id = '' AND e.video_id = ? AND e.text = ?",
+            [item["platform"], item["data_mode"], *user_params, item["video_id"], item["text"]],
+        ).fetchall()
+        # 严格要求候选唯一且满足时间逻辑校验
+        if len(rows) != 1:
+            return None
+        return rows[0] if _evidence_temporal_compatible(rows[0], item) else None
+
+    # 反向兼容：DOM 兜底无评论 ID，但库内已有该稳定用户同视频同正文的带 ID 证据
+    rows = conn.execute(
+        "SELECT e.id, e.lead_id, e.platform_comment_id, e.comment_published_at, e.captured_at, l.deleted_at "
+        "FROM evidences e JOIN leads l ON l.id = e.lead_id "
+        f"WHERE e.platform = ? AND l.data_mode = ? AND {user_sql} "
+        "AND e.platform_comment_id != '' AND e.video_id = ? AND e.text = ?",
+        [item["platform"], item["data_mode"], *user_params, item["video_id"], item["text"]],
+    ).fetchall()
+    if len(rows) != 1:
+        return None
+    return rows[0] if _evidence_temporal_compatible(rows[0], item) else None
 
 
 def ingest_records(
@@ -244,13 +435,68 @@ def ingest_records(
             stats["filtered_region"] += 1
             continue
         existing_evidence = conn.execute(
-            "SELECT id, lead_id FROM evidences WHERE fingerprint = ?", (item["fingerprint"],)
+            "SELECT e.id, e.lead_id, e.platform_comment_id, e.comment_published_at, e.captured_at, l.deleted_at "
+            "FROM evidences e JOIN leads l ON l.id = e.lead_id WHERE e.fingerprint = ?",
+            (item["fingerprint"],),
         ).fetchone()
+        if existing_evidence and not item["platform_comment_id"] and not _evidence_temporal_compatible(existing_evidence, item):
+            # 无 cid 但存在发布时间/采集时序冲突：视为新评论，用发布时间区分指纹避免误合并
+            item["fingerprint"] = _fingerprint([
+                item["platform"], item["data_mode"], item["unique_key"],
+                item["video_id"], item["text"], item["comment_published_at"],
+            ])
+            existing_evidence = conn.execute(
+                "SELECT e.id, e.lead_id, e.platform_comment_id, e.comment_published_at, e.captured_at, l.deleted_at "
+                "FROM evidences e JOIN leads l ON l.id = e.lead_id WHERE e.fingerprint = ?",
+                (item["fingerprint"],),
+            ).fetchone()
+        if not existing_evidence and item["platform_comment_id"]:
+            existing_evidence = conn.execute(
+                "SELECT e.id, e.lead_id, e.platform_comment_id, e.comment_published_at, e.captured_at, l.deleted_at "
+                "FROM evidences e JOIN leads l ON l.id = e.lead_id "
+                "WHERE e.platform = ? AND l.data_mode = ? AND e.platform_comment_id = ? LIMIT 1",
+                (item["platform"], item["data_mode"], item["platform_comment_id"]),
+            ).fetchone()
+        if not existing_evidence:
+            existing_evidence = _find_legacy_evidence_match(conn, item)
         if existing_evidence:
+            if str(existing_evidence["deleted_at"] or "") != "":
+                stats["skipped"] += 1
+                continue
+            ev_id = int(existing_evidence["id"])
+            lead_id = int(existing_evidence["lead_id"])
+            backfilled_pub = False
+            if item["platform_comment_id"] and not str(existing_evidence["platform_comment_id"] or ""):
+                conn.execute(
+                    "UPDATE evidences SET platform_comment_id = ? WHERE id = ?",
+                    (item["platform_comment_id"], ev_id),
+                )
+            if item["comment_published_at"] and not str(existing_evidence["comment_published_at"] or ""):
+                conn.execute(
+                    "UPDATE evidences SET comment_published_at = ? WHERE id = ?",
+                    (item["comment_published_at"], ev_id),
+                )
+                backfilled_pub = True
+            # 重复采集旧评论：仅更新最近采集时间，严禁刷新真实活跃时间
             conn.execute(
-                "UPDATE leads SET last_seen = MAX(last_seen, ?) WHERE id = ?",
-                (item["captured_at"], existing_evidence["lead_id"]),
+                "UPDATE leads SET "
+                "last_collected_at = MAX(CASE WHEN last_collected_at = '' THEN ? ELSE last_collected_at END, ?), "
+                "last_seen = MAX(CASE WHEN last_seen = '' THEN ? ELSE last_seen END, ?) "
+                "WHERE id = ?",
+                (
+                    item["captured_at"], item["captured_at"],
+                    item["captured_at"], item["captured_at"],
+                    lead_id,
+                ),
             )
+            if backfilled_pub:
+                conn.execute(
+                    "UPDATE leads SET last_active_at = COALESCE(("
+                    "SELECT MAX(e.comment_published_at) FROM evidences e "
+                    "WHERE e.lead_id = leads.id AND e.comment_published_at != ''"
+                    "), '') WHERE id = ?",
+                    (lead_id,),
+                )
             stats["skipped"] += 1
             continue
 
@@ -258,16 +504,22 @@ def ingest_records(
             "SELECT * FROM leads WHERE platform = ? AND data_mode = ? AND unique_key = ?",
             (item["platform"], item["data_mode"], item["unique_key"]),
         ).fetchone()
+        if lead is not None and str(lead["deleted_at"] or "") != "":
+            # 回收站中的线索不被静默复活，需用户显式恢复
+            stats["skipped"] += 1
+            continue
         if lead is None:
             cursor = conn.execute(
                 "INSERT INTO leads(platform, data_mode, unique_key, platform_user_id, nickname, avatar_url, "
-                "profile_url, region, source_keyword, is_creator, first_seen, last_seen, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "profile_url, region, ip_location, source_keyword, is_creator, "
+                "first_seen, last_seen, last_collected_at, last_active_at, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     item["platform"], item["data_mode"], item["unique_key"], item["platform_user_id"],
                     item["nickname"], item["avatar_url"], item["profile_url"], item["author_region"],
-                    item["source_keyword"], 1 if item["is_creator"] else 0, item["captured_at"],
-                    item["captured_at"], _now(), _now(),
+                    item["author_region"], item["source_keyword"], 1 if item["is_creator"] else 0,
+                    item["captured_at"], item["captured_at"], item["captured_at"],
+                    item["comment_published_at"], _now(), _now(),
                 ),
             )
             lead_id = int(cursor.lastrowid)
@@ -280,25 +532,38 @@ def ingest_records(
                 "avatar_url = CASE WHEN avatar_url = '' THEN ? ELSE avatar_url END, "
                 "profile_url = CASE WHEN profile_url = '' THEN ? ELSE profile_url END, "
                 "platform_user_id = CASE WHEN platform_user_id = '' THEN ? ELSE platform_user_id END, "
+                "ip_location = CASE WHEN ? != '' THEN ? ELSE ip_location END, "
+                "region = CASE WHEN ? != '' THEN ? ELSE region END, "
                 "source_keyword = CASE WHEN source_keyword = '' THEN ? ELSE source_keyword END, "
                 "is_creator = MAX(is_creator, ?), "
-                "first_seen = MIN(first_seen, ?), last_seen = MAX(last_seen, ?), updated_at = ? "
+                "first_seen = MIN(first_seen, ?), "
+                "last_collected_at = MAX(CASE WHEN last_collected_at = '' THEN ? ELSE last_collected_at END, ?), "
+                "last_active_at = CASE WHEN ? != '' THEN MAX(CASE WHEN last_active_at = '' THEN ? ELSE last_active_at END, ?) ELSE last_active_at END, "
+                "last_seen = MAX(CASE WHEN last_seen = '' THEN ? ELSE last_seen END, ?), updated_at = ? "
                 "WHERE id = ?",
                 (
                     item["nickname"], item["nickname"], item["avatar_url"], item["profile_url"],
-                    item["platform_user_id"], item["source_keyword"], 1 if item["is_creator"] else 0,
-                    item["captured_at"], item["captured_at"], _now(), lead_id,
+                    item["platform_user_id"], item["author_region"], item["author_region"],
+                    item["author_region"], item["author_region"], item["source_keyword"],
+                    1 if item["is_creator"] else 0,
+                    item["captured_at"],
+                    item["captured_at"], item["captured_at"],
+                    item["comment_published_at"], item["comment_published_at"], item["comment_published_at"],
+                    item["captured_at"], item["captured_at"],
+                    _now(), lead_id,
                 ),
             )
             stats["updated_leads"] += 1
         conn.execute(
-            "INSERT INTO evidences(lead_id, task_id, platform, video_id, video_url, video_title, keyword, "
-            "text, author_region, like_count, captured_at, fingerprint, raw_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO evidences(lead_id, task_id, platform, platform_comment_id, video_id, video_url, "
+            "video_title, keyword, text, author_region, like_count, comment_published_at, captured_at, "
+            "fingerprint, raw_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                lead_id, task_id, item["platform"], item["video_id"], item["video_url"],
-                item["video_title"], item["source_keyword"], item["text"], item["author_region"],
-                item["like_count"], item["captured_at"], item["fingerprint"], item["raw_json"],
+                lead_id, task_id, item["platform"], item["platform_comment_id"], item["video_id"],
+                item["video_url"], item["video_title"], item["source_keyword"], item["text"],
+                item["author_region"], item["like_count"], item["comment_published_at"],
+                item["captured_at"], item["fingerprint"], item["raw_json"],
             ),
         )
         stats["new_evidence"] += 1
@@ -312,6 +577,15 @@ def _truthy(value: Any) -> bool:
     if isinstance(value, bool):
         return value
     return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _province_scope_sql(settings: Dict[str, Any], alias: str = "l") -> Tuple[str, List[Any]]:
+    """统一的目标省份过滤条件：仅依据真实 IP 属地（ip_location），确保列表、统计与导出完全一致。"""
+    province = str(settings.get("province") or "湖南")
+    only_ip = bool(settings.get("only_target_province", True))
+    if only_ip:
+        return f"({alias}.data_mode = 'demo' OR {alias}.ip_location LIKE ?)", [f"{province}%"]
+    return "1 = 1", []
 
 
 def _lead_filters(
@@ -331,18 +605,24 @@ def _lead_filters(
     hide_noise: Optional[Any] = None,
     hide_creator: Optional[Any] = None,
     due_follow: Optional[Any] = None,
+    deleted: Optional[Any] = None,
 ) -> Tuple[str, List[Any]]:
     clauses: List[str] = ["1 = 1"]
     params: List[Any] = []
+    if _truthy(deleted):
+        clauses.append("l.deleted_at != ''")
+    else:
+        clauses.append("l.deleted_at = ''")
     if query:
         like = f"%{query.strip()}%"
         clauses.append(
-            "(l.nickname LIKE ? OR l.region LIKE ? OR l.source_keyword LIKE ? OR l.platform_user_id LIKE ? "
+            "(l.nickname LIKE ? OR l.ip_location LIKE ? OR l.mentioned_region LIKE ? OR l.college_region LIKE ? "
+            "OR l.source_keyword LIKE ? OR l.platform_user_id LIKE ? "
             "OR l.note LIKE ? OR l.contact_json LIKE ? OR l.manual_contact_json LIKE ? OR l.persona LIKE ? "
             "OR l.need_type LIKE ? OR l.year_tag LIKE ? OR l.tags_json LIKE ? OR EXISTS ("
             "SELECT 1 FROM evidences e WHERE e.lead_id = l.id AND (e.text LIKE ? OR e.keyword LIKE ?)))"
         )
-        params.extend([like] * 13)
+        params.extend([like] * 15)
     if grade:
         grades = [g.strip().upper() for g in str(grade).split(",") if g.strip().upper() in ("A", "B", "C")]
         if len(grades) == 1:
@@ -356,7 +636,7 @@ def _lead_filters(
         clauses.append("l.status = ?")
         params.append(status)
     if region:
-        clauses.append("l.region LIKE ?")
+        clauses.append("l.ip_location LIKE ?")
         params.append(f"%{region}%")
     if keyword:
         clauses.append(
@@ -384,8 +664,8 @@ def _lead_filters(
     if year_tag:
         clauses.append("l.year_tag = ?")
         params.append(year_tag)
-    if ip_province:
-        clauses.append("(l.data_mode = 'demo' OR l.region LIKE ?)")
+    if ip_province and not _truthy(deleted):
+        clauses.append("(l.data_mode = 'demo' OR l.ip_location LIKE ?)")
         params.append(f"{ip_province}%")
     if _truthy(hide_noise):
         clauses.append("l.is_noise = 0")
@@ -413,6 +693,16 @@ def _serialize_lead(row: sqlite3.Row, with_latest: bool = True) -> Dict[str, Any
     item["has_contact"] = bool(item.get("has_contact"))
     item["has_manual_contact"] = contacts_count(item["manual_contact"]) > 0
     item["next_follow_at"] = str(item.get("next_follow_at") or "")
+    item["ip_location"] = str(item.get("ip_location") or "")
+    item["mentioned_region"] = str(item.get("mentioned_region") or "")
+    item["college_region"] = str(item.get("college_region") or "")
+    item["region"] = item["ip_location"]
+    item["first_seen_at"] = str(item.get("first_seen") or "")
+    item["last_collected_at"] = str(item.get("last_collected_at") or item.get("last_seen") or "")
+    item["last_active_at"] = str(item.get("last_active_at") or "")
+    item["deleted_at"] = str(item.get("deleted_at") or "")
+    item["deleted_reason"] = str(item.get("deleted_reason") or "")
+    item["is_deleted"] = bool(item["deleted_at"])
     summary_text = str(item.pop("summary_text", "") or "")
     summary_video_url = str(item.pop("summary_video_url", "") or "")
     if with_latest:
@@ -442,6 +732,7 @@ def list_leads(
     hide_noise: Optional[Any] = None,
     hide_creator: Optional[Any] = None,
     due_follow: Optional[Any] = None,
+    deleted: Optional[Any] = None,
     sort: str = "score",
     page: int = 1,
     page_size: int = 20,
@@ -452,17 +743,26 @@ def list_leads(
         has_contact=has_contact, data_mode=data_mode, min_score=min_score,
         persona=persona, need_type=need_type, year_tag=year_tag,
         hide_noise=hide_noise, hide_creator=hide_creator, due_follow=due_follow,
+        deleted=deleted,
         ip_province=(
             str(settings.get("province") or "湖南")
             if settings.get("only_target_province", True) else None
         ),
     )
     order = {
-        "score": "l.score DESC, l.last_seen DESC",
-        "last_seen": "l.last_seen DESC, l.score DESC",
-        "created_at": "l.created_at DESC, l.id DESC",
+        "score": "l.score DESC, CASE WHEN l.last_active_at = '' THEN 1 ELSE 0 END ASC, l.last_active_at DESC, l.last_collected_at DESC",
+        "last_seen": "CASE WHEN l.last_active_at = '' THEN 1 ELSE 0 END ASC, l.last_active_at DESC, l.last_collected_at DESC, l.score DESC",
+        "last_active": "CASE WHEN l.last_active_at = '' THEN 1 ELSE 0 END ASC, l.last_active_at DESC, l.last_collected_at DESC, l.score DESC",
+        "last_collected": "CASE WHEN l.last_collected_at = '' THEN 1 ELSE 0 END ASC, l.last_collected_at DESC, l.score DESC",
+        "created_at": "l.first_seen DESC, l.id DESC",
+        "deleted_at": "l.deleted_at DESC, l.id DESC",
         "next_follow": "CASE WHEN l.next_follow_at = '' THEN 1 ELSE 0 END ASC, l.next_follow_at ASC, l.score DESC",
-    }.get(sort, "l.score DESC, l.last_seen DESC")
+    }.get(
+        sort,
+        "l.deleted_at DESC, l.id DESC"
+        if _truthy(deleted)
+        else "l.score DESC, CASE WHEN l.last_active_at = '' THEN 1 ELSE 0 END ASC, l.last_active_at DESC, l.last_collected_at DESC",
+    )
     page = max(1, int(page))
     page_size = min(100, max(1, int(page_size)))
     total = conn.execute(f"SELECT COUNT(*) AS c FROM leads l WHERE {where}", params).fetchone()["c"]
@@ -490,14 +790,16 @@ def get_lead(conn: sqlite3.Connection, lead_id: int) -> Dict[str, Any]:
     settings = db.get_settings(conn)
     item = _serialize_lead(row, with_latest=False)
     evidences = conn.execute(
-        "SELECT id, task_id, video_id, video_url, video_title, keyword, text, author_region, "
-        "like_count, captured_at FROM evidences WHERE lead_id = ? ORDER BY captured_at DESC, id DESC",
+        "SELECT id, task_id, platform_comment_id, video_id, video_url, video_title, keyword, text, "
+        "author_region, like_count, comment_published_at, captured_at "
+        "FROM evidences WHERE lead_id = ? ORDER BY COALESCE(NULLIF(comment_published_at, ''), captured_at) DESC, id DESC",
         (lead_id,),
     ).fetchall()
     item["evidences"] = [dict(e) for e in evidences]
     logs = conn.execute(
-        "SELECT id, status_from, status_to, content, next_follow_at, created_at "
-        "FROM follow_logs WHERE lead_id = ? ORDER BY created_at DESC, id DESC LIMIT 30",
+        "SELECT id, action_type, status_from, status_to, note_from, note_to, "
+        "next_follow_from, next_follow_to, source, content, next_follow_at, created_at "
+        "FROM follow_logs WHERE lead_id = ? ORDER BY created_at DESC, id DESC LIMIT 50",
         (lead_id,),
     ).fetchall()
     item["follow_logs"] = [dict(log_row) for log_row in logs]
@@ -556,14 +858,63 @@ def update_lead(conn: sqlite3.Connection, lead_id: int, changes: Dict[str, Any])
 
     explicit_log = _clean_text(changes.get("follow_log"), 500) if "follow_log" in changes else ""
     status_changed = new_status != old_status
-    note_changed = ("note" in changes) and (new_note != old_note) and bool(new_note)
-    next_changed = ("next_follow_at" in changes) and (new_next != old_next) and bool(new_next)
+    note_changed = ("note" in changes) and (new_note != old_note)
+    next_changed = ("next_follow_at" in changes) and (new_next != old_next)
     if explicit_log or status_changed or note_changed or next_changed:
-        log_content = explicit_log or (new_note if note_changed else "")
+        changed_kinds = [
+            kind
+            for kind, flag in (
+                ("status_change", status_changed),
+                ("note_change", note_changed),
+                ("next_follow_change", next_changed),
+            )
+            if flag
+        ]
+        if len(changed_kinds) > 1:
+            action_type = "multi_update"
+        elif len(changed_kinds) == 1:
+            action_type = changed_kinds[0]
+        else:
+            action_type = "manual_log"
+
+        parts: List[str] = []
+        if explicit_log:
+            parts.append(explicit_log)
+        else:
+            if note_changed:
+                if new_note and not old_note:
+                    parts.append(f"新增备注：{new_note}")
+                elif not new_note and old_note:
+                    parts.append(f"清空备注（原：{old_note[:80]}）")
+                else:
+                    parts.append(f"修改备注：{new_note}")
+            if next_changed:
+                if new_next and not old_next:
+                    parts.append(f"设置回访时间：{new_next}")
+                elif not new_next and old_next:
+                    parts.append(f"清除回访时间（原：{old_next}）")
+                else:
+                    parts.append(f"修改回访时间：{old_next} → {new_next}")
+        log_content = "；".join(parts)
         conn.execute(
-            "INSERT INTO follow_logs(lead_id, status_from, status_to, content, next_follow_at, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (lead_id, old_status, new_status, log_content, new_next if next_changed else "", _now()),
+            "INSERT INTO follow_logs("
+            "lead_id, action_type, status_from, status_to, note_from, note_to, "
+            "next_follow_from, next_follow_to, source, content, next_follow_at, created_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                lead_id,
+                action_type,
+                old_status,
+                new_status,
+                old_note if note_changed else "",
+                new_note if note_changed else "",
+                old_next if next_changed else "",
+                new_next if next_changed else "",
+                "single",
+                log_content,
+                new_next if next_changed else "",
+                _now(),
+            ),
         )
 
     if needs_rescore:
@@ -572,18 +923,112 @@ def update_lead(conn: sqlite3.Connection, lead_id: int, changes: Dict[str, Any])
     return get_lead(conn, lead_id)
 
 
-def bulk_leads(conn: sqlite3.Connection, ids: List[int], action: str, value: Any = None) -> Dict[str, int]:
+def trash_leads(conn: sqlite3.Connection, ids: List[int], reason: str = "manual_delete") -> Dict[str, int]:
+    """将线索移入回收站（软删除），避免误删导致不可恢复。"""
     clean_ids = [int(i) for i in ids if str(i).isdigit()]
     if not clean_ids:
         return {"affected": 0}
     marks = ",".join("?" for _ in clean_ids)
-    if action == "delete":
-        cursor = conn.execute(f"DELETE FROM leads WHERE id IN ({marks})", clean_ids)
-        return {"affected": cursor.rowcount}
-    if action == "status" and value in VALID_STATUSES:
-        cursor = conn.execute(
-            f"UPDATE leads SET status = ?, updated_at = ? WHERE id IN ({marks})", [value, _now()] + clean_ids
+    rows = conn.execute(
+        f"SELECT id, status FROM leads WHERE id IN ({marks}) AND deleted_at = ''", clean_ids
+    ).fetchall()
+    if not rows:
+        return {"affected": 0}
+    now = _now()
+    target_ids = [int(r["id"]) for r in rows]
+    target_marks = ",".join("?" for _ in target_ids)
+    conn.execute(
+        f"UPDATE leads SET deleted_at = ?, deleted_reason = ?, updated_at = ? WHERE id IN ({target_marks})",
+        [now, _clean_text(reason, 60), now] + target_ids,
+    )
+    reason_label = {"manual_delete": "单条移入回收站", "bulk_delete": "批量移入回收站", "expired_cleanup": "过期低意向清理移入回收站"}.get(reason, reason)
+    for row in rows:
+        conn.execute(
+            "INSERT INTO follow_logs(lead_id, action_type, status_from, status_to, source, content, created_at) "
+            "VALUES (?, 'trash', ?, ?, ?, ?, ?)",
+            (int(row["id"]), row["status"], row["status"], "batch" if len(rows) > 1 else "single", reason_label, now),
         )
+    return {"affected": len(target_ids)}
+
+
+def restore_leads(conn: sqlite3.Connection, ids: List[int]) -> Dict[str, int]:
+    """从回收站恢复线索。"""
+    clean_ids = [int(i) for i in ids if str(i).isdigit()]
+    if not clean_ids:
+        return {"affected": 0}
+    marks = ",".join("?" for _ in clean_ids)
+    rows = conn.execute(
+        f"SELECT id, status FROM leads WHERE id IN ({marks}) AND deleted_at != ''", clean_ids
+    ).fetchall()
+    if not rows:
+        return {"affected": 0}
+    now = _now()
+    target_ids = [int(r["id"]) for r in rows]
+    target_marks = ",".join("?" for _ in target_ids)
+    conn.execute(
+        f"UPDATE leads SET deleted_at = '', deleted_reason = '', updated_at = ? WHERE id IN ({target_marks})",
+        [now] + target_ids,
+    )
+    for row in rows:
+        conn.execute(
+            "INSERT INTO follow_logs(lead_id, action_type, status_from, status_to, source, content, created_at) "
+            "VALUES (?, 'restore', ?, ?, ?, ?, ?)",
+            (int(row["id"]), row["status"], row["status"], "batch" if len(rows) > 1 else "single", "从回收站恢复线索", now),
+        )
+    return {"affected": len(target_ids)}
+
+
+def purge_leads(conn: sqlite3.Connection, ids: List[int]) -> Dict[str, int]:
+    """彻底删除回收站中的线索（仅允许删除已软删除的线索）。"""
+    clean_ids = [int(i) for i in ids if str(i).isdigit()]
+    if not clean_ids:
+        return {"affected": 0}
+    marks = ",".join("?" for _ in clean_ids)
+    cursor = conn.execute(
+        f"DELETE FROM leads WHERE id IN ({marks}) AND deleted_at != ''", clean_ids
+    )
+    return {"affected": cursor.rowcount}
+
+
+def bulk_leads(conn: sqlite3.Connection, ids: List[int], action: str, value: Any = None) -> Dict[str, int]:
+    clean_ids = [int(i) for i in ids if str(i).isdigit()]
+    if not clean_ids:
+        return {"affected": 0}
+    if action == "delete":
+        return trash_leads(conn, clean_ids, reason="bulk_delete")
+    if action == "restore":
+        return restore_leads(conn, clean_ids)
+    if action == "purge":
+        return purge_leads(conn, clean_ids)
+    if action == "status" and value in VALID_STATUSES:
+        marks = ",".join("?" for _ in clean_ids)
+        rows = conn.execute(
+            f"SELECT id, status FROM leads WHERE id IN ({marks}) AND deleted_at = ''", clean_ids
+        ).fetchall()
+        if not rows:
+            return {"affected": 0}
+        now = _now()
+        target_ids = [int(r["id"]) for r in rows]
+        target_marks = ",".join("?" for _ in target_ids)
+        cursor = conn.execute(
+            f"UPDATE leads SET status = ?, updated_at = ? WHERE id IN ({target_marks})",
+            [value, now] + target_ids,
+        )
+        for row in rows:
+            old_status = str(row["status"])
+            if old_status != value:
+                conn.execute(
+                    "INSERT INTO follow_logs("
+                    "lead_id, action_type, status_from, status_to, source, content, created_at"
+                    ") VALUES (?, 'batch_status', ?, ?, 'batch', ?, ?)",
+                    (
+                        int(row["id"]),
+                        old_status,
+                        value,
+                        f"批量修改状态：{STATUS_LABELS.get(old_status, old_status)} → {STATUS_LABELS.get(value, value)}",
+                        now,
+                    ),
+                )
         return {"affected": cursor.rowcount}
     raise ServiceError("不支持的批量操作")
 
@@ -594,20 +1039,112 @@ def delete_demo_data(conn: sqlite3.Connection) -> Dict[str, int]:
     return {"deleted_leads": cursor.rowcount}
 
 
-def cleanup_expired_leads(conn: sqlite3.Connection, dry_run: bool = False) -> Dict[str, Any]:
-    """按 keep_days 清理过期低意向（C 类、未跟进/无效、无备注、无联系方式）的真实线索。"""
+def cleanup_expired_leads(
+    conn: sqlite3.Connection,
+    dry_run: bool = False,
+    include_unknown_active: bool = False,
+) -> Dict[str, Any]:
+    """按 keep_days 将过期低意向真实线索移入回收站。
+    默认禁止将真实活跃时间未知（last_active_at=''）的线索认定为长期未活跃；
+    仅当显式开启 include_unknown_active=True 时，才补充按最近采集时间清理未知活跃时间线索。
+    严格保护：有跟进历史、有回访计划（含未来回访）、有备注、有联系方式或非 C 类/已跟进线索。
+    """
     settings = db.get_settings(conn)
     keep_days = max(1, int(settings.get("keep_days", 90)))
     cutoff = (datetime.now(timezone.utc) - timedelta(days=keep_days)).isoformat(timespec="seconds")
-    where = (
-        "data_mode = 'real' AND grade = 'C' AND status IN ('new', 'invalid') "
-        "AND note = '' AND has_contact = 0 AND last_seen < ?"
+    include_unknown = bool(include_unknown_active)
+
+    base_c_where = "deleted_at = '' AND data_mode = 'real' AND grade = 'C'"
+    protection_where = (
+        "status IN ('new', 'invalid') "
+        "AND note = '' "
+        "AND has_contact = 0 "
+        "AND next_follow_at = '' "
+        "AND NOT EXISTS (SELECT 1 FROM follow_logs fl WHERE fl.lead_id = leads.id)"
     )
-    count = int(conn.execute(f"SELECT COUNT(*) AS c FROM leads WHERE {where}", (cutoff,)).fetchone()["c"])
+    active_time_cond = "(last_active_at != '' AND last_active_at < ?)"
+    collected_time_cond = "(last_active_at = '' AND COALESCE(NULLIF(last_collected_at, ''), NULLIF(last_seen, '')) IS NOT NULL AND COALESCE(NULLIF(last_collected_at, ''), NULLIF(last_seen, '')) < ?)"
+
+    if include_unknown:
+        time_cond = f"({active_time_cond} OR {collected_time_cond})"
+        time_params: Tuple[Any, ...] = (cutoff, cutoff)
+    else:
+        time_cond = active_time_cond
+        time_params = (cutoff,)
+
+    expired_c_where = f"{base_c_where} AND {time_cond}"
+    eligible_where = f"{expired_c_where} AND {protection_where}"
+
+    total_expired_c = int(
+        conn.execute(f"SELECT COUNT(*) AS c FROM leads WHERE {expired_c_where}", time_params).fetchone()["c"]
+    )
+    eligible_rows = conn.execute(
+        f"SELECT id, nickname, ip_location, grade, status, last_active_at, last_collected_at, last_seen, summary_text "
+        f"FROM leads WHERE {eligible_where} "
+        "ORDER BY COALESCE(NULLIF(last_active_at, ''), NULLIF(last_collected_at, ''), last_seen) ASC",
+        time_params,
+    ).fetchall()
+
+    by_active_time_count = sum(1 for r in eligible_rows if str(r["last_active_at"] or "") != "")
+    by_collected_time_count = len(eligible_rows) - by_active_time_count
+    unknown_active_skipped_count = 0
+    if not include_unknown:
+        unknown_active_skipped_count = int(
+            conn.execute(
+                f"SELECT COUNT(*) AS c FROM leads WHERE {base_c_where} AND {collected_time_cond} AND {protection_where}",
+                (cutoff,),
+            ).fetchone()["c"]
+        )
+
+    count = len(eligible_rows)
+    protected_count = max(0, total_expired_c - count)
+    basis_parts = [f"按真实活跃时间 {by_active_time_count} 条"]
+    if include_unknown:
+        basis_parts.append(f"按最近采集时间（活跃时间未知）{by_collected_time_count} 条")
+    elif unknown_active_skipped_count > 0:
+        basis_parts.append(f"另有 {unknown_active_skipped_count} 条活跃时间未知线索默认受保护")
+    basis_summary = "；".join(basis_parts)
+
     if dry_run:
-        return {"count": count, "keep_days": keep_days, "cutoff": cutoff}
-    cursor = conn.execute(f"DELETE FROM leads WHERE {where}", (cutoff,))
-    return {"deleted": cursor.rowcount, "keep_days": keep_days, "cutoff": cutoff}
+        sample = []
+        for r in eligible_rows[:10]:
+            has_active = bool(str(r["last_active_at"] or ""))
+            sample.append({
+                "id": int(r["id"]),
+                "nickname": r["nickname"],
+                "ip_location": r["ip_location"],
+                "last_active_at": str(r["last_active_at"] or ""),
+                "last_collected_at": str(r["last_collected_at"] or r["last_seen"] or ""),
+                "cleanup_basis": "last_active_at" if has_active else "last_collected_at",
+                "cleanup_basis_label": "按真实活跃时间" if has_active else "按最近采集时间（活跃时间未知）",
+                "summary_text": str(r["summary_text"] or "")[:80],
+            })
+        return {
+            "count": count,
+            "protected_count": protected_count,
+            "include_unknown_active": include_unknown,
+            "by_active_time_count": by_active_time_count,
+            "by_collected_time_count": by_collected_time_count,
+            "unknown_active_skipped_count": unknown_active_skipped_count,
+            "basis_summary": basis_summary,
+            "keep_days": keep_days,
+            "cutoff": cutoff,
+            "sample": sample,
+        }
+    target_ids = [int(r["id"]) for r in eligible_rows]
+    moved = trash_leads(conn, target_ids, reason="expired_cleanup")["affected"] if target_ids else 0
+    return {
+        "deleted": moved,
+        "moved_to_trash": moved,
+        "protected_count": protected_count,
+        "include_unknown_active": include_unknown,
+        "by_active_time_count": by_active_time_count,
+        "by_collected_time_count": by_collected_time_count,
+        "unknown_active_skipped_count": unknown_active_skipped_count,
+        "basis_summary": basis_summary,
+        "keep_days": keep_days,
+        "cutoff": cutoff,
+    }
 
 
 def _export_rows(conn: sqlite3.Connection, filters: Dict[str, Any]):
@@ -631,7 +1168,7 @@ def _export_rows(conn: sqlite3.Connection, filters: Dict[str, Any]):
         "SELECT l.*, "
         "(SELECT e.text FROM evidences e WHERE e.lead_id = l.id ORDER BY e.captured_at DESC, e.id DESC LIMIT 1) AS latest_text, "
         "(SELECT e.video_url FROM evidences e WHERE e.lead_id = l.id ORDER BY e.captured_at DESC, e.id DESC LIMIT 1) AS latest_video_url "
-        f"FROM leads l WHERE {where} ORDER BY l.score DESC, l.last_seen DESC",
+        f"FROM leads l WHERE {where} ORDER BY l.score DESC, CASE WHEN l.last_active_at = '' THEN 1 ELSE 0 END ASC, l.last_active_at DESC, l.last_collected_at DESC",
         params,
     ).fetchall()
     return rows, settings
@@ -656,24 +1193,28 @@ def export_leads_csv(conn: sqlite3.Connection, **filters: Any) -> str:
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     writer.writerow([
-        "线索ID", "昵称", "意向等级", "意向分", "跟进状态", "下次回访", "地域", "手机号", "微信号", "QQ",
+        "线索ID", "昵称", "意向等级", "意向分", "跟进状态", "下次回访",
+        "IP属地", "评论提及地域", "意向院校地域",
+        "手机号", "微信号", "QQ",
         "抖音用户ID", "主页链接", "来源关键词", "代表评论", "评论视频", "评分依据",
         "人群分类", "核心需求", "目标年份", "详细标签", "建议跟进策略",
-        "首次发现", "最近发现", "备注", "数据模式",
+        "首次发现", "最近采集", "真实活跃时间", "备注", "数据模式",
     ])
     for row in rows:
         item = _serialize_lead(row)
         contacts = item["contact"]
         writer.writerow([
             item["id"], item["nickname"], item["grade"], item["score"],
-            STATUS_LABELS.get(item["status"], item["status"]), item.get("next_follow_at", ""), item["region"],
+            STATUS_LABELS.get(item["status"], item["status"]), item.get("next_follow_at", ""),
+            item.get("ip_location", ""), item.get("mentioned_region", ""), item.get("college_region", ""),
             " / ".join(contacts.get("phones", [])), " / ".join(contacts.get("wechat", [])),
             " / ".join(contacts.get("qq", [])), item["platform_user_id"], item["profile_url"],
             item["source_keyword"], item.get("latest_text", ""), item.get("latest_video_url", ""),
             "；".join(f'{s["label"]}{s["points"]:+d}' for s in item["signals"]),
             item.get("persona", ""), item.get("need_type", ""), item.get("year_tag", ""),
             " / ".join(item.get("tags", [])), item.get("advice", ""),
-            item["first_seen"], item["last_seen"], item["note"],
+            item["first_seen"], item.get("last_collected_at", ""), item.get("last_active_at") or "未知",
+            item["note"],
             MODE_LABELS.get(item["data_mode"], item["data_mode"]),
         ])
     return "\ufeff" + output.getvalue()
@@ -687,8 +1228,10 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
 
     detail_headers = [
         "线索ID", "昵称", "意向等级", "意向分", "跟进状态", "下次回访", "人群分类", "核心需求", "目标年份",
-        "IP属地/地域", "手机号", "微信号", "QQ", "抖音用户ID", "主页链接", "来源关键词",
-        "代表评论", "评论视频", "详细标签", "评分依据", "建议跟进策略", "首次发现", "最近发现",
+        "IP属地", "评论提及地域", "意向院校地域",
+        "手机号", "微信号", "QQ", "抖音用户ID", "主页链接", "来源关键词",
+        "代表评论", "评论视频", "详细标签", "评分依据", "建议跟进策略",
+        "首次发现", "最近采集", "真实活跃时间",
         "跟进备注", "数据模式",
     ]
     detail_rows: List[List[Any]] = [detail_headers]
@@ -699,19 +1242,21 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
             int(item["id"]), item["nickname"], item["grade"], int(item["score"]),
             STATUS_LABELS.get(item["status"], item["status"]), item.get("next_follow_at", ""),
             item.get("persona", ""), item.get("need_type", ""), item.get("year_tag", ""),
-            item["region"], " / ".join(contacts.get("phones", [])),
+            item.get("ip_location", ""), item.get("mentioned_region", ""), item.get("college_region", ""),
+            " / ".join(contacts.get("phones", [])),
             " / ".join(contacts.get("wechat", [])), " / ".join(contacts.get("qq", [])),
             item["platform_user_id"], item["profile_url"], item["source_keyword"],
             item.get("latest_text", ""), item.get("latest_video_url", ""),
             " / ".join(item.get("tags", [])),
             "；".join(f'{s["label"]}{s["points"]:+d}' for s in item["signals"]),
             item.get("advice", ""), _friendly_time(item["first_seen"]),
-            _friendly_time(item["last_seen"]), item["note"],
+            _friendly_time(item.get("last_collected_at", "")),
+            _friendly_time(item.get("last_active_at", "")) if item.get("last_active_at") else "未知", item["note"],
             MODE_LABELS.get(item["data_mode"], item["data_mode"]),
         ])
     builder.add_sheet(
         "线索明细", detail_rows,
-        widths=[8, 18, 9, 8, 10, 14, 16, 12, 10, 13, 16, 16, 12, 22, 32, 16, 46, 32, 28, 40, 46, 18, 18, 26, 10],
+        widths=[8, 18, 9, 8, 10, 14, 16, 12, 10, 12, 14, 14, 16, 16, 12, 22, 32, 16, 46, 32, 28, 40, 46, 18, 18, 18, 26, 10],
         autofilter=True,
     )
 
@@ -770,14 +1315,9 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
 
 def list_keywords(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
     settings = db.get_settings(conn)
-    province = str(settings.get("province") or "湖南")
-    only_ip = bool(settings.get("only_target_province", True))
-    if only_ip:
-        scope_sql = "(l.data_mode = 'demo' OR l.region LIKE ?)"
-        scope_params: List[Any] = [f"{province}%", f"{province}%"]
-    else:
-        scope_sql = "1 = 1"
-        scope_params = []
+    prov_sql, prov_params = _province_scope_sql(settings, "l")
+    scope_sql = f"l.deleted_at = '' AND {prov_sql}"
+    scope_params = prov_params + prov_params
     rows = conn.execute(
         "SELECT k.*, "
         f"(SELECT COUNT(*) FROM evidences e JOIN leads l ON l.id = e.lead_id WHERE e.keyword = k.keyword AND {scope_sql}) AS evidence_count, "
@@ -862,11 +1402,97 @@ def _task_defaults() -> Dict[str, Any]:
     }
 
 
+def is_task_active(task: Dict[str, Any]) -> bool:
+    status = str(task.get("status") or "")
+    if status in ACTIVE_TASK_STATUSES:
+        return True
+    return status == "waiting_verification" and not task.get("finished_at")
+
+
+def evaluate_task_outcome(
+    stats: Dict[str, Any],
+    failed_items: Optional[List[Dict[str, Any]]] = None,
+    login_expired: bool = False,
+    verification_reason: str = "",
+) -> Tuple[str, str, str]:
+    """根据采集统计与失败明细精确判定任务终态，杜绝虚假成功。返回 (status, failure_reason, message)。"""
+    failures = list(failed_items or [])
+    if login_expired:
+        reason = str(stats.get("login_reason") or "抖音登录态已失效或页面要求重新登录")
+        return "login_expired", reason, "抖音登录态已失效，请重新登录后重试"
+    if verification_reason:
+        return "waiting_verification", verification_reason, f"等待验证未完成：{verification_reason}"
+
+    ingested = int(stats.get("new_leads", 0)) + int(stats.get("updated_leads", 0)) + int(stats.get("new_evidence", 0))
+    scanned_videos = int(stats.get("scanned_videos", 0))
+    videos_succeeded = (
+        int(stats["videos_succeeded"])
+        if "videos_succeeded" in stats
+        else scanned_videos
+    )
+    video_failures = [f for f in failures if isinstance(f, dict) and f.get("type") == "video"]
+    videos_failed = (
+        int(stats["videos_failed"])
+        if "videos_failed" in stats
+        else len(video_failures)
+    )
+    videos_attempted = (
+        int(stats["videos_attempted"])
+        if "videos_attempted" in stats
+        else (videos_succeeded + videos_failed)
+    )
+    search_hits = int(stats.get("search_hits", 0))
+    comments_seen = int(stats.get("comments_seen", 0))
+    filtered_region = int(stats.get("filtered_region", 0))
+    skipped_videos_region = int(stats.get("skipped_videos_region", 0))
+    skipped_videos_dup = int(stats.get("skipped_videos_dup", 0))
+    skipped_comments = int(stats.get("skipped", 0))
+    error_count = max(len(failures), int(stats.get("errors", 0)), videos_failed)
+
+    # 全部尝试视频失败且无任何成功处理的视频，必须判定为 failed（不得误判为 partial_success）
+    if videos_attempted > 0 and videos_succeeded == 0 and (videos_failed > 0 or error_count > 0):
+        first_reason = (video_failures[0].get("reason", "") if video_failures else (failures[0].get("reason", "") if failures else ""))
+        reason = first_reason or f"全部 {videos_attempted} 个视频采集失败，无成功处理视频"
+        return "failed", reason, f"采集失败：{reason}"
+
+    if error_count > 0 and videos_succeeded == 0 and ingested == 0 and skipped_videos_region == 0 and skipped_videos_dup == 0:
+        first_reason = failures[0].get("reason", "") if failures else ""
+        reason = first_reason or f"全部关键词采集失败（异常 {error_count} 项）"
+        return "failed", reason, f"采集失败：{reason}"
+
+    if search_hits == 0 and videos_attempted == 0 and videos_succeeded == 0 and comments_seen == 0 and error_count == 0:
+        reason = "所选关键词未搜索到任何可用视频结果"
+        return "no_results", reason, "无搜索结果"
+
+    if error_count > 0:
+        reason = f"部分关键词或视频采集失败（成功视频 {videos_succeeded} 个，失败 {error_count} 项），其余已完成"
+        return "partial_success", reason, f"部分成功：成功视频 {videos_succeeded} 个，{error_count} 项失败可重试"
+
+    filtered_total = filtered_region + skipped_videos_region + skipped_videos_dup + skipped_comments
+    if ingested == 0 and filtered_total > 0:
+        parts = []
+        if skipped_videos_region:
+            parts.append(f"外省视频 {skipped_videos_region} 个")
+        if skipped_videos_dup:
+            parts.append(f"重复/冷却视频 {skipped_videos_dup} 个")
+        if filtered_region:
+            parts.append(f"外省或无属地评论 {filtered_region} 条")
+        if skipped_comments:
+            parts.append(f"重复评论 {skipped_comments} 条")
+        reason = "本次扫描内容全部被过滤或去重（" + "，".join(parts) + "）"
+        return "all_filtered", reason, "全部被过滤（无新增线索）"
+
+    return "completed", "", "采集成功"
+
+
 def _serialize_task(row: sqlite3.Row) -> Dict[str, Any]:
     item = dict(row)
     item["keywords"] = _parse_json(item.pop("keywords_json", "[]"), [])
     item["config"] = _parse_json(item.pop("config_json", "{}"), {})
     item["stats"] = _parse_json(item.pop("stats_json", "{}"), {})
+    item["failed_items"] = _parse_json(item.pop("failed_items_json", "[]"), [])
+    item["failure_reason"] = str(item.get("failure_reason") or item.get("error") or "")
+    item["status_label"] = TASK_STATUS_LABELS.get(str(item.get("status") or ""), str(item.get("status") or ""))
     return item
 
 
@@ -876,8 +1502,10 @@ def create_task(conn: sqlite3.Connection, payload: Dict[str, Any]) -> Dict[str, 
         raise ServiceError("无效的采集模式")
     if mode == "real":
         active_real = conn.execute(
-            "SELECT id FROM tasks WHERE mode = 'real' AND status IN ('queued', 'running', 'stopping') "
-            "ORDER BY id DESC LIMIT 1"
+            "SELECT id FROM tasks WHERE mode = 'real' AND ("
+            "status IN ('queued', 'running', 'stopping') "
+            "OR (status = 'waiting_verification' AND finished_at IS NULL)"
+            ") ORDER BY id DESC LIMIT 1"
         ).fetchone()
         if active_real:
             raise ServiceError(f"已有真实采集任务 #{active_real['id']} 正在运行，请等待它结束后再发起")
@@ -931,13 +1559,129 @@ def create_task(conn: sqlite3.Connection, payload: Dict[str, Any]) -> Dict[str, 
         val = str(incoming_config["publish_time"])
         if val in VALID_PUBLISH_TIMES:
             config["publish_time"] = val
+    if "retry_keywords" in incoming_config and isinstance(incoming_config.get("retry_keywords"), list):
+        retry_kws = [
+            _clean_text(kw, 40)
+            for kw in incoming_config["retry_keywords"]
+            if _clean_text(kw, 40)
+        ]
+        config["retry_keywords"] = list(dict.fromkeys(retry_kws))
+    if isinstance(incoming_config.get("retry_videos"), list):
+        clean_retry_videos: List[Dict[str, str]] = []
+        seen_rvids: set[str] = set()
+        for entry in incoming_config["retry_videos"]:
+            if not isinstance(entry, dict):
+                continue
+            vid = _clean_text(entry.get("video_id"), 80)
+            kw = _clean_text(entry.get("keyword"), 40)
+            if vid and vid not in seen_rvids:
+                seen_rvids.add(vid)
+                clean_retry_videos.append({"video_id": vid, "keyword": kw})
+        if clean_retry_videos:
+            config["retry_videos"] = clean_retry_videos
+            config["retry_video_ids"] = [item["video_id"] for item in clean_retry_videos]
+    elif isinstance(incoming_config.get("retry_video_ids"), list):
+        retry_videos = [
+            _clean_text(vid, 80)
+            for vid in incoming_config["retry_video_ids"]
+            if _clean_text(vid, 80)
+        ]
+        if retry_videos:
+            config["retry_video_ids"] = list(dict.fromkeys(retry_videos))
+    if isinstance(incoming_config.get("exclude_video_ids"), list):
+        excl_vids = [
+            _clean_text(vid, 80)
+            for vid in incoming_config["exclude_video_ids"]
+            if _clean_text(vid, 80)
+        ]
+        if excl_vids:
+            config["exclude_video_ids"] = list(dict.fromkeys(excl_vids))
+    parent_task_id = payload.get("parent_task_id")
+    if parent_task_id is not None:
+        try:
+            parent_task_id = int(parent_task_id)
+        except (TypeError, ValueError):
+            parent_task_id = None
     name = _clean_text(payload.get("name"), 80) or f"{'演示采集' if mode == 'demo' else '抖音采集'} · {datetime.now().strftime('%m-%d %H:%M')}"
     cursor = conn.execute(
-        "INSERT INTO tasks(name, mode, keywords_json, config_json, status, stats_json, created_at) "
-        "VALUES (?, ?, ?, ?, 'queued', '{}', ?)",
-        (name, mode, _dumps(keywords), _dumps(config), _now()),
+        "INSERT INTO tasks(name, mode, keywords_json, config_json, status, stats_json, "
+        "failure_reason, failed_items_json, parent_task_id, created_at) "
+        "VALUES (?, ?, ?, ?, 'queued', '{}', '', '[]', ?, ?)",
+        (name, mode, _dumps(keywords), _dumps(config), parent_task_id, _now()),
     )
     return get_task(conn, int(cursor.lastrowid))
+
+
+def create_retry_task(conn: sqlite3.Connection, task_id: int) -> Dict[str, Any]:
+    """精准重试原任务中失败的关键词和/或失败的视频（混合失败时分别处理，不丢弃视频 ID，不重复成功部分）。"""
+    source = get_task(conn, task_id)
+    if is_task_active(source):
+        raise ServiceError("原任务仍在运行，请等待结束或先停止后再重试")
+    failed_items = source.get("failed_items") or []
+    retry_keywords: List[str] = []
+    retry_videos: List[Dict[str, str]] = []
+    seen_video_ids: set[str] = set()
+    display_keywords: List[str] = []
+    for entry in failed_items:
+        if not isinstance(entry, dict):
+            continue
+        entry_type = str(entry.get("type") or "")
+        kw = _clean_text(entry.get("keyword"), 40)
+        vid = _clean_text(entry.get("video_id"), 80)
+        if entry_type == "video" and vid:
+            if vid not in seen_video_ids:
+                seen_video_ids.add(vid)
+                retry_videos.append({"video_id": vid, "keyword": kw})
+            if kw and kw not in display_keywords:
+                display_keywords.append(kw)
+        elif kw:
+            if kw not in retry_keywords:
+                retry_keywords.append(kw)
+            if kw not in display_keywords:
+                display_keywords.append(kw)
+    if not retry_keywords and not retry_videos:
+        retry_keywords = list(source.get("keywords") or [])
+        display_keywords = list(retry_keywords)
+    if not display_keywords:
+        display_keywords = list(source.get("keywords") or [])
+    if not display_keywords and not retry_videos:
+        raise ServiceError("原任务没有可重试的关键词或视频")
+    retry_config = dict(source.get("config") or {})
+    retry_config["skip_recent_hours"] = 0
+    retry_config["retry_keywords"] = retry_keywords
+    if retry_videos:
+        retry_config["retry_videos"] = retry_videos
+        retry_config["retry_video_ids"] = [item["video_id"] for item in retry_videos]
+    else:
+        retry_config.pop("retry_videos", None)
+        retry_config.pop("retry_video_ids", None)
+
+    # 汇总原任务已成功处理的视频 ID，在混合重试时排除，避免重复采集
+    succeeded_vids: List[str] = []
+    source_stats = source.get("stats") or {}
+    if isinstance(source_stats.get("succeeded_video_ids"), list):
+        for vid in source_stats["succeeded_video_ids"]:
+            clean_vid = _clean_text(vid, 80)
+            if clean_vid and clean_vid not in seen_video_ids and clean_vid not in succeeded_vids:
+                succeeded_vids.append(clean_vid)
+    for row in conn.execute(
+        "SELECT DISTINCT video_id FROM evidences WHERE task_id = ? AND video_id != ''", (task_id,)
+    ).fetchall():
+        clean_vid = _clean_text(row["video_id"], 80)
+        if clean_vid and clean_vid not in seen_video_ids and clean_vid not in succeeded_vids:
+            succeeded_vids.append(clean_vid)
+    if succeeded_vids:
+        retry_config["exclude_video_ids"] = succeeded_vids[:1000]
+    else:
+        retry_config.pop("exclude_video_ids", None)
+    retry_name = _clean_text(f"重试 #{task_id} · {source['name']}", 80)
+    return create_task(conn, {
+        "name": retry_name,
+        "mode": source["mode"],
+        "keywords": display_keywords or ["重试视频"],
+        "config": retry_config,
+        "parent_task_id": task_id,
+    })
 
 
 def get_task(conn: sqlite3.Connection, task_id: int) -> Dict[str, Any]:
@@ -960,6 +1704,8 @@ def update_task(
     pid: Optional[int] = None,
     log_path: Optional[str] = None,
     error: Optional[str] = None,
+    failure_reason: Optional[str] = None,
+    failed_items: Optional[List[Dict[str, Any]]] = None,
     started: bool = False,
     finished: bool = False,
 ) -> Dict[str, Any]:
@@ -983,6 +1729,15 @@ def update_task(
     if error is not None:
         fields.append("error = ?")
         params.append(error)
+        if failure_reason is None and error:
+            fields.append("failure_reason = ?")
+            params.append(error)
+    if failure_reason is not None:
+        fields.append("failure_reason = ?")
+        params.append(_clean_text(failure_reason, 500))
+    if failed_items is not None:
+        fields.append("failed_items_json = ?")
+        params.append(_dumps(failed_items[:200]))
     if started:
         fields.append("started_at = COALESCE(started_at, ?)")
         params.append(_now())
@@ -995,11 +1750,15 @@ def update_task(
 
 
 def recover_interrupted_tasks(conn: sqlite3.Connection) -> int:
-    rows = conn.execute("SELECT id FROM tasks WHERE status IN ('queued','running','stopping')").fetchall()
+    rows = conn.execute(
+        "SELECT id FROM tasks WHERE status IN ('queued','running','stopping') "
+        "OR (status = 'waiting_verification' AND finished_at IS NULL)"
+    ).fetchall()
+    reason = "服务重启，任务已中断，可重新发起或重试失败部分"
     for row in rows:
         conn.execute(
-            "UPDATE tasks SET status = 'interrupted', error = ?, finished_at = ? WHERE id = ?",
-            ("服务重启，任务已中断，可重新发起采集", _now(), row["id"]),
+            "UPDATE tasks SET status = 'interrupted', error = ?, failure_reason = ?, finished_at = ? WHERE id = ?",
+            (reason, reason, _now(), row["id"]),
         )
     return len(rows)
 
@@ -1012,12 +1771,8 @@ def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
     settings = db.get_settings(conn)
     province = str(settings.get("province") or "湖南")
     only_ip = bool(settings.get("only_target_province", True))
-    if only_ip:
-        scope = "(l.data_mode = 'demo' OR l.region LIKE ?)"
-        scope_params: List[Any] = [f"{province}%"]
-    else:
-        scope = "1 = 1"
-        scope_params = []
+    prov_sql, scope_params = _province_scope_sql(settings, "l")
+    scope = f"l.deleted_at = '' AND {prov_sql}"
     total = conn.execute(f"SELECT COUNT(*) AS c FROM leads l WHERE {scope}", scope_params).fetchone()["c"]
     real = conn.execute(
         f"SELECT COUNT(*) AS c FROM leads l WHERE {scope} AND l.data_mode = 'real'", scope_params
@@ -1025,10 +1780,11 @@ def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
     demo = conn.execute(
         f"SELECT COUNT(*) AS c FROM leads l WHERE {scope} AND l.data_mode = 'demo'", scope_params
     ).fetchone()["c"]
+    trash_count = conn.execute("SELECT COUNT(*) AS c FROM leads WHERE deleted_at != ''").fetchone()["c"]
     excluded_region = 0
     if only_ip:
         excluded_region = conn.execute(
-            "SELECT COUNT(*) AS c FROM leads WHERE data_mode = 'real' AND region NOT LIKE ?",
+            "SELECT COUNT(*) AS c FROM leads WHERE deleted_at = '' AND data_mode = 'real' AND ip_location NOT LIKE ?",
             (f"{province}%",),
         ).fetchone()["c"]
     grade_rows = conn.execute(
@@ -1072,8 +1828,8 @@ def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
         scope_params,
     ).fetchone()["c"]
     regions = [dict(row) for row in conn.execute(
-        f"SELECT l.region AS region, COUNT(*) AS count FROM leads l WHERE {scope} AND l.region != '' "
-        "GROUP BY l.region ORDER BY count DESC, l.region LIMIT 7",
+        f"SELECT l.ip_location AS region, COUNT(*) AS count FROM leads l WHERE {scope} AND l.ip_location != '' "
+        "GROUP BY l.ip_location ORDER BY count DESC, l.ip_location LIMIT 7",
         scope_params,
     )]
     keywords = [dict(row) for row in conn.execute(
@@ -1126,6 +1882,7 @@ def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
             "noise_count": noise_count,
             "creator_count": creator_count,
             "excluded_region": excluded_region,
+            "trash_count": trash_count,
             "today_new": today_new,
             "evidences": evidences,
             "converted": statuses["converted"],

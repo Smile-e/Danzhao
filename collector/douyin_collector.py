@@ -99,6 +99,10 @@ class CaptchaTimeout(Exception):
     pass
 
 
+class LoginExpiredError(Exception):
+    pass
+
+
 class PlaywrightUnavailable(RuntimeError):
     pass
 
@@ -165,6 +169,39 @@ class DouyinCollector:
         raw_pub = str(self.config.get("publish_time") or "0")
         self.publish_time = raw_pub if raw_pub in ("0", "1", "7", "180") else "0"
         self.skip_recent_hours = max(0, int(self.config.get("skip_recent_hours", 24)))
+        self.retry_videos: List[Dict[str, str]] = []
+        raw_retry_videos = self.config.get("retry_videos")
+        if isinstance(raw_retry_videos, list) and raw_retry_videos:
+            seen_rvids: Set[str] = set()
+            for entry in raw_retry_videos:
+                if not isinstance(entry, dict):
+                    continue
+                vid = str(entry.get("video_id") or "").strip()
+                kw = str(entry.get("keyword") or "").strip()
+                if vid and vid not in seen_rvids:
+                    seen_rvids.add(vid)
+                    self.retry_videos.append({"video_id": vid, "keyword": kw})
+        else:
+            fallback_kw = self.keywords[0] if self.keywords else ""
+            for vid in (self.config.get("retry_video_ids") or []):
+                clean_vid = str(vid).strip()
+                if clean_vid and not any(v["video_id"] == clean_vid for v in self.retry_videos):
+                    self.retry_videos.append({"video_id": clean_vid, "keyword": fallback_kw})
+        self.retry_video_ids: List[str] = [item["video_id"] for item in self.retry_videos]
+        self._retry_video_id_set: Set[str] = set(self.retry_video_ids)
+        self.exclude_video_ids: Set[str] = {
+            str(vid).strip()
+            for vid in (self.config.get("exclude_video_ids") or [])
+            if str(vid).strip() and str(vid).strip() not in self._retry_video_id_set
+        }
+        if "retry_keywords" in self.config and isinstance(self.config.get("retry_keywords"), list):
+            self.retry_keywords: List[str] = [
+                str(kw).strip() for kw in self.config["retry_keywords"] if str(kw).strip()
+            ]
+        elif self.retry_videos:
+            self.retry_keywords = []
+        else:
+            self.retry_keywords = list(self.keywords)
         self.target_province = str(settings.get("province") or "湖南")
         self.only_target_province = bool(settings.get("only_target_province", True))
         self._target_cities = [city for city, prov in CITY_TO_PROVINCE.items() if prov == self.target_province]
@@ -174,12 +211,24 @@ class DouyinCollector:
         self.captcha_wait_seconds = int(self.config.get("captcha_wait_seconds", 360))
         self.run_started = time.time()
         self._current_keyword = ""
-        self.visited_videos: Set[str] = set()
+        self._login_expired_reason = ""
+        self._confirmed_zero_comment_videos: Set[str] = set()
+        self._comment_api_errors: Dict[str, str] = {}
+        self._last_video_outcome: str = ""
+        self.succeeded_video_ids: List[str] = []
+        self.failed_items: List[Dict[str, Any]] = []
+        # 显式区分视频状态：已跳过（过滤淘汰）/ 待处理（候选通过）/ 已处理（进入实际采集）
+        self.skipped_videos: Set[str] = set()
+        self.queued_videos: Set[str] = set()
+        self.processed_videos: Set[str] = set()
         self.video_meta: Dict[str, Dict[str, Any]] = {}
         self.search_videos: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self.comments: Dict[str, "OrderedDict[str, Dict[str, Any]]"] = {}
         self.total_stats = {
-            "progress": 0, "scanned_videos": 0, "comments_seen": 0,
+            "progress": 0, "search_hits": 0, "scanned_videos": 0,
+            "videos_attempted": 0, "videos_succeeded": 0, "videos_failed": 0,
+            "succeeded_video_ids": [],
+            "comments_seen": 0,
             "new_leads": 0, "updated_leads": 0, "new_evidence": 0,
             "skipped": 0, "filtered_region": 0, "skipped_videos_region": 0,
             "skipped_videos_dup": 0, "replies_expanded": 0,
@@ -212,29 +261,59 @@ class DouyinCollector:
         except Exception:
             return False
 
+    @property
+    def visited_videos(self) -> Set[str]:
+        return self.skipped_videos | self.queued_videos | self.processed_videos
+
+    def _is_video_known_in_search(self, video_id: str) -> bool:
+        return (
+            video_id in self.processed_videos
+            or video_id in self.queued_videos
+            or video_id in self.skipped_videos
+            or video_id in self.exclude_video_ids
+            or video_id in self._retry_video_id_set
+        )
+
     def filter_candidate_videos(self, video_ids: List[str], check_recent_db: bool = True) -> List[str]:
-        """对搜索出的候选视频执行任务内去重、历史冷却去重与外省标题预过滤。"""
+        """对搜索出的候选视频执行任务内去重、历史冷却去重与外省标题预过滤。
+        筛选通过的视频仅进入 queued_videos（待处理），不提前标记为 processed_videos（已处理）。
+        """
         selected: List[str] = []
+        seen_in_batch: Set[str] = set()
         for video_id in video_ids:
             if len(selected) >= self.max_videos:
                 break
-            if video_id in self.visited_videos:
+            if video_id in self.exclude_video_ids:
+                self.skipped_videos.add(video_id)
+                self.total_stats["skipped_videos_dup"] = int(self.total_stats.get("skipped_videos_dup", 0)) + 1
+                log(f"跳过原任务已成功视频：{video_id}")
+                continue
+            if video_id in self._retry_video_id_set:
+                # 留给指定失败视频阶段按原关键词处理，避免被其他失败关键词抢占归属
+                continue
+            if (
+                video_id in seen_in_batch
+                or video_id in self.processed_videos
+                or video_id in self.queued_videos
+                or video_id in self.skipped_videos
+            ):
                 self.total_stats["skipped_videos_dup"] = int(self.total_stats.get("skipped_videos_dup", 0)) + 1
                 log(f"跳过任务内重复视频：{video_id}")
                 continue
             title = str((self.video_meta.get(video_id) or {}).get("title") or "")
             other_prov = self._is_other_province_video(title)
             if other_prov:
-                self.visited_videos.add(video_id)
+                self.skipped_videos.add(video_id)
                 self.total_stats["skipped_videos_region"] = int(self.total_stats.get("skipped_videos_region", 0)) + 1
                 log(f"跳过外省视频（标题含「{other_prov}」）：{video_id}")
                 continue
             if check_recent_db and self._was_recently_crawled(video_id):
-                self.visited_videos.add(video_id)
+                self.skipped_videos.add(video_id)
                 self.total_stats["skipped_videos_dup"] = int(self.total_stats.get("skipped_videos_dup", 0)) + 1
                 log(f"跳过近 {self.skip_recent_hours} 小时内已采集视频：{video_id}")
                 continue
-            self.visited_videos.add(video_id)
+            seen_in_batch.add(video_id)
+            self.queued_videos.add(video_id)
             selected.append(video_id)
         return selected
 
@@ -299,6 +378,11 @@ class DouyinCollector:
     def _consume_search_payload(self, payload: Any) -> None:
         if not isinstance(payload, dict):
             return
+        status_code = payload.get("status_code")
+        status_msg = str(payload.get("status_msg") or "")
+        if status_code in (8, 2154) or "请先登录" in status_msg or "未登录" in status_msg:
+            self._login_expired_reason = f"抖音搜索接口返回未登录状态（code={status_code} {status_msg}）".strip()
+            return
         entries = payload.get("data") or payload.get("aweme_list") or []
         if not isinstance(entries, list):
             return
@@ -345,8 +429,47 @@ class DouyinCollector:
 
     def _consume_comment_payload(self, payload: Any, video_id: str, is_reply: bool) -> None:
         if not isinstance(payload, dict):
+            if video_id and not is_reply:
+                self._comment_api_errors[video_id] = "评论接口返回非对象结构（异常数据结构）"
             return
-        items = payload.get("comments") or payload.get("data") or []
+        status_code = payload.get("status_code")
+        status_msg = str(payload.get("status_msg") or "")
+        if status_code in (8, 2154) or "请先登录" in status_msg or "未登录" in status_msg:
+            self._login_expired_reason = f"抖音评论接口返回未登录状态（code={status_code} {status_msg}）".strip()
+            return
+        if status_code not in (None, 0):
+            if video_id:
+                self._comment_api_errors[video_id] = f"评论接口异常（code={status_code} {status_msg}）".strip()
+            return
+        has_comments_key = "comments" in payload
+        has_data_key = "data" in payload
+        raw_items = payload.get("comments") if has_comments_key else (payload.get("data") if has_data_key else None)
+        if not isinstance(raw_items, list):
+            if video_id and not is_reply:
+                self._comment_api_errors[video_id] = "评论接口返回异常数据结构（缺少有效评论列表）"
+            return
+        items = raw_items
+        if not items and video_id and not is_reply:
+            raw_total = payload.get("total")
+            has_more_present = "has_more" in payload
+            raw_has_more = payload.get("has_more")
+            if isinstance(raw_total, bool):
+                total_num = None
+            else:
+                try:
+                    total_num = int(raw_total) if raw_total is not None else None
+                except (TypeError, ValueError):
+                    total_num = None
+            if total_num is not None and total_num > 0:
+                self._comment_api_errors[video_id] = f"评论接口声称共 {total_num} 条评论但返回空列表（疑似解析或风控异常）"
+                return
+            has_more_explicit_false = has_more_present and (
+                raw_has_more is False or (type(raw_has_more) is int and raw_has_more == 0)
+            )
+            # 仅当明确给出 status_code==0、total==0 且显式 has_more 为 0/False 时，才确认为可靠 API 零评论证据
+            if status_code == 0 and total_num == 0 and has_more_explicit_false:
+                self._confirmed_zero_comment_videos.add(video_id)
+            return
         if not isinstance(items, list):
             return
         bucket = self.comments.setdefault(video_id, OrderedDict())
@@ -356,9 +479,8 @@ class DouyinCollector:
             text = str(comment.get("text") or comment.get("content") or "").strip()
             if not text:
                 continue
-            cid = str(comment.get("cid") or comment.get("comment_id") or "")
-            if not cid:
-                cid = f"text:{abs(hash((video_id, text, (comment.get('user') or {}).get('uid'))))}"
+            raw_cid = str(comment.get("cid") or comment.get("comment_id") or "").strip()
+            cid = raw_cid or f"text:{abs(hash((video_id, text, (comment.get('user') or {}).get('uid'))))}"
             if cid in bucket:
                 continue
             user = comment.get("user") or {}
@@ -368,6 +490,7 @@ class DouyinCollector:
             author_region = str(
                 comment.get("ip_label") or user.get("ip_location") or user.get("ip_label") or ""
             ).strip()
+            comment_published_at = service._parse_timestamp(comment.get("create_time"))
             reply_to = ""
             if is_reply:
                 reply_to = str(comment.get("reply_to_username") or "")
@@ -378,6 +501,9 @@ class DouyinCollector:
                 "nickname": nickname,
                 "author_id": sec_uid or uid,
                 "sec_uid": sec_uid,
+                "uid": uid,
+                "platform_comment_id": raw_cid,
+                "comment_published_at": comment_published_at,
                 "profile_url": f"https://www.douyin.com/user/{sec_uid}" if sec_uid else "",
                 "author_region": author_region,
                 "like_count": int(comment.get("digg_count") or 0),
@@ -451,6 +577,35 @@ class DouyinCollector:
             pass
         return False
 
+    def _is_login_expired(self, page) -> bool:
+        if self._login_expired_reason:
+            return True
+        try:
+            url = str(page.url or "")
+            if "/login" in url or "passport.douyin.com" in url:
+                self._login_expired_reason = f"页面跳转到登录页（{url[:100]}）"
+                return True
+        except Exception:
+            pass
+        try:
+            body = page.locator("body").inner_text(timeout=1200)
+            markers = ("扫码登录", "验证码登录", "登录后免费畅享", "请先登录", "登录抖音")
+            if len(body) < 1600 and any(m in body for m in markers):
+                self._login_expired_reason = "抖音页面要求扫码或验证码登录，当前登录态已失效"
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _set_task_status(self, status: str, **stats: Any) -> None:
+        merged = {**self.total_stats, **stats}
+        self.total_stats = merged
+        try:
+            with db.session() as conn:
+                service.update_task(conn, self.task_id, status=status, stats=merged)
+        except Exception as exc:
+            log(f"更新任务状态失败（不影响采集）：{exc}")
+
     def _guard_captcha(self, page, where: str) -> None:
         if not self._is_captcha(page):
             return
@@ -467,7 +622,7 @@ class DouyinCollector:
             f"抖音可能连续要求两步验证（点选图形 + 拖动拼图），全部完成后才会继续。"
             f"任务将等待最多 {self.captcha_wait_seconds} 秒。"
         )
-        self._update(message=f"等待人工完成安全验证（{where}）")
+        self._set_task_status("waiting_verification", message=f"等待人工完成安全验证（{where}）")
         if not self.wait_captcha:
             raise CaptchaTimeout("遇到安全验证，且任务未开启“等待人工验证”")
         deadline = time.time() + self.captcha_wait_seconds
@@ -489,6 +644,7 @@ class DouyinCollector:
                 time.sleep(1.2)
                 if not self._is_captcha(page):
                     log("安全验证已通过，继续采集。")
+                    self._set_task_status("running", message="安全验证已通过，继续采集")
                     return
             if time.time() - last_notice > 30:
                 left = int(deadline - time.time())
@@ -562,7 +718,7 @@ class DouyinCollector:
     def _candidate_usable_count(self) -> int:
         usable = 0
         for video_id, meta in self.search_videos.items():
-            if video_id in self.visited_videos:
+            if self._is_video_known_in_search(video_id):
                 continue
             if self._is_other_province_video(str(meta.get("title") or "")):
                 continue
@@ -607,8 +763,11 @@ class DouyinCollector:
             if round_index == 2:
                 self._guard_captcha(page, "搜索页")
         all_candidates = list(self.search_videos.keys())
+        self.total_stats["search_hits"] = int(self.total_stats.get("search_hits", 0)) + len(all_candidates)
         video_ids = self.filter_candidate_videos(all_candidates)
         if not all_candidates:
+            if self._is_login_expired(page):
+                raise LoginExpiredError(self._login_expired_reason or "抖音登录态已失效，请重新登录后重试")
             try:
                 page_title = page.title()
                 current_url = page.url
@@ -616,12 +775,15 @@ class DouyinCollector:
                 if "没有找到" in body_text or "暂无结果" in body_text:
                     log(f"关键词「{keyword}」没有搜索结果。")
                 else:
-                    log(
-                        f"关键词「{keyword}」未解析到视频（页面标题：{page_title!r}，"
-                        f"URL：{current_url[:120]}），可能页面结构变化、需要登录或仍在加载。"
-                    )
-            except Exception:
-                log(f"关键词「{keyword}」未解析到视频。")
+                    reason = f"关键词「{keyword}」未解析到视频（页面标题：{page_title!r}）"
+                    log(f"{reason}，URL：{current_url[:120]}")
+                    self.total_stats["errors"] = int(self.total_stats.get("errors", 0)) + 1
+                    self.failed_items.append({"type": "keyword", "keyword": keyword, "reason": reason})
+            except Exception as exc:
+                reason = f"关键词「{keyword}」搜索页解析异常：{exc}"
+                log(reason)
+                self.total_stats["errors"] = int(self.total_stats.get("errors", 0)) + 1
+                self.failed_items.append({"type": "keyword", "keyword": keyword, "reason": reason[:200]})
         else:
             log(
                 f"关键词「{keyword}」发现 {len(all_candidates)} 个视频，"
@@ -742,12 +904,48 @@ class DouyinCollector:
             log(f"视频 {video_id} 展开二级回复 {expanded} 处")
         return expanded
 
+    def _classify_empty_video_page(self, page, video_id: str, goto_error: str = "") -> tuple[bool, str]:
+        """严格区分可靠零评论证据与页面解析异常/证据冲突。返回 (is_real_zero_comments, failure_reason)。"""
+        if self._is_login_expired(page):
+            raise LoginExpiredError(self._login_expired_reason or "抖音登录态已失效，请重新登录后重试")
+        if video_id in self._comment_api_errors:
+            return False, self._comment_api_errors[video_id]
+        api_zero_confirmed = video_id in self._confirmed_zero_comment_videos
+        zero_phrases = (
+            "暂无评论", "还没有评论", "抢沙发", "成为第一个评论",
+            "评论已关闭", "作者关闭了评论",
+        )
+        body_text = ""
+        try:
+            body_text = page.locator("body").inner_text(timeout=1200) or ""
+        except Exception:
+            body_text = ""
+        # 先检查页面是否存在正向评论数（如“10条评论”）；若存在则即便 API 返回零评论也属证据冲突/解析异常
+        pos_match = re.search(r"(?<![0-9])[1-9]\d*\s*条评论", body_text)
+        if pos_match:
+            if api_zero_confirmed:
+                return False, f"评论证据冲突：接口返回零评论，但页面明确显示「{pos_match.group(0)}」（解析异常）"
+            return False, f"页面显示存在评论（{pos_match.group(0)}）但未解析到评论内容（页面解析异常）"
+        if api_zero_confirmed:
+            return True, ""
+        if any(marker in body_text for marker in zero_phrases):
+            return True, ""
+        # 严格数字边界匹配，避免“10条评论”“20 条评论”误匹配“0条评论”
+        if re.search(r"(?<![0-9])0\s*条评论", body_text):
+            return True, ""
+        if goto_error:
+            return False, f"视频页加载失败：{goto_error}"
+        return False, "未解析到评论且缺少可靠零评论证据（页面解析异常或待确认）"
+
     def collect_video(self, context, video_id: str, page=None) -> List[Dict[str, Any]]:
         owns_page = page is None
         if owns_page:
             page = context.new_page()
             self._attach_network(page)
         dom_records: List[Dict[str, Any]] = []
+        self._last_video_outcome = ""
+        self._comment_api_errors.pop(video_id, None)
+        goto_error = ""
         try:
             log(f"打开视频 {video_id}")
             try:
@@ -756,6 +954,7 @@ class DouyinCollector:
                     wait_until="domcontentloaded", timeout=45000,
                 )
             except Exception as exc:
+                goto_error = str(exc)[:160]
                 log(f"视频页加载异常（尝试继续）：{exc}")
             self._wait_network(page, random.uniform(3.0, 4.6))
             self._guard_captcha(page, "视频页")
@@ -778,6 +977,7 @@ class DouyinCollector:
                 self.total_stats["skipped_videos_region"] = int(self.total_stats.get("skipped_videos_region", 0)) + 1
                 log(f"详情页标题含外省「{other_prov}」，跳过深滚：{video_id}")
                 self.comments.pop(video_id, None)
+                self._last_video_outcome = "skipped_region"
                 return []
 
             # 动态计算滚动轮次，优先定位实际评论滚动容器
@@ -813,13 +1013,48 @@ class DouyinCollector:
                 self._expand_replies(page, video_id)
             else:
                 dom_records = self._extract_comments_dom(page, video_id)
+            network_records = list((self.comments.pop(video_id, None) or {}).values())
+            # 网络接口拿到评论时优先使用；否则使用同一详情页的 DOM 兜底结果。
+            records = network_records or dom_records
+            if not records:
+                is_zero_ok, fail_reason = self._classify_empty_video_page(page, video_id, goto_error=goto_error)
+                if not is_zero_ok:
+                    log(f"视频 {video_id} 判定为解析异常：{fail_reason}")
+                    self._last_video_outcome = "failed"
+                    self.total_stats["errors"] = int(self.total_stats.get("errors", 0)) + 1
+                    self.failed_items.append({
+                        "type": "video",
+                        "keyword": self._current_keyword,
+                        "video_id": video_id,
+                        "reason": fail_reason[:200],
+                    })
+                    return []
+            self._last_video_outcome = "succeeded"
+            # 补全视频标题，按采集上限截断。
+            video_info = self.video_meta.get(video_id, {})
+            for record in records:
+                record["video_title"] = video_info.get("title") or record.get("video_title") or ""
+                record["video_url"] = video_info.get("source_url") or record.get("video_url") or ""
+            log(f"视频 {video_id} 收集评论 {len(records[: self.max_comments])} 条")
+            return records[: self.max_comments]
         except CaptchaTimeout:
+            raise
+        except LoginExpiredError:
             raise
         except StopRequested:
             raise
         except Exception as exc:
             log(f"视频 {video_id} 解析异常：{exc}")
+            self._last_video_outcome = "failed"
             self.total_stats["errors"] = int(self.total_stats.get("errors", 0)) + 1
+            self.failed_items.append({
+                "type": "video",
+                "keyword": self._current_keyword,
+                "video_id": video_id,
+                "reason": str(exc)[:200],
+            })
+            self.comments.pop(video_id, None)
+            return []
         finally:
             if owns_page:
                 try:
@@ -827,16 +1062,126 @@ class DouyinCollector:
                 except Exception:
                     pass
 
-        network_records = list((self.comments.pop(video_id, None) or {}).values())
-        # 网络接口拿到评论时优先使用；否则使用同一详情页的 DOM 兜底结果。
-        records = network_records or dom_records
-        # 补全视频标题，按采集上限截断。
-        video_info = self.video_meta.get(video_id, {})
-        for record in records:
-            record["video_title"] = video_info.get("title") or record.get("video_title") or ""
-            record["video_url"] = video_info.get("source_url") or record.get("video_url") or ""
-        log(f"视频 {video_id} 收集评论 {len(records[: self.max_comments])} 条")
-        return records[: self.max_comments]
+    def _process_video(self, context, video_page, video_id: str, keyword: str, progress_after: int, label_prefix: str = "已完成") -> None:
+        self._current_keyword = keyword
+        records = self.collect_video(context, video_id, page=video_page)
+        outcome = self._last_video_outcome or "succeeded"
+        if outcome == "skipped_region":
+            self._update(progress=progress_after)
+            return
+        self.total_stats["videos_attempted"] = int(self.total_stats.get("videos_attempted", 0)) + 1
+        if outcome == "failed":
+            self.total_stats["videos_failed"] = int(self.total_stats.get("videos_failed", 0)) + 1
+            self._update(
+                progress=progress_after,
+                message=(
+                    f"视频 {video_id} 解析失败（成功 {self.total_stats['videos_succeeded']} / "
+                    f"失败 {self.total_stats['videos_failed']}）"
+                ),
+            )
+            return
+        if records:
+            with db.session() as conn:
+                stats = service.ingest_records(
+                    conn, records, task_id=self.task_id, commit_each=False
+                )
+            for key in ("new_leads", "updated_leads", "new_evidence", "skipped", "filtered_region"):
+                self.total_stats[key] = int(self.total_stats.get(key, 0)) + int(stats.get(key, 0))
+        self.total_stats["videos_succeeded"] = int(self.total_stats.get("videos_succeeded", 0)) + 1
+        self.total_stats["scanned_videos"] = int(self.total_stats.get("videos_succeeded", 0))
+        if video_id and video_id not in self.succeeded_video_ids:
+            self.succeeded_video_ids.append(video_id)
+            self.total_stats["succeeded_video_ids"] = self.succeeded_video_ids[:1000]
+        self.total_stats["comments_seen"] = int(self.total_stats.get("comments_seen", 0)) + len(records)
+        self._update(
+            progress=progress_after,
+            message=(
+                f"{label_prefix}视频 {self.total_stats['videos_succeeded']} 个，"
+                f"累计评论 {self.total_stats['comments_seen']} 条"
+            ),
+        )
+
+    def _execute_plan(self, context, page, video_page) -> None:
+        """执行采集计划：分别处理目标/失败关键词与指定重试视频（支持混合失败精准重试）。"""
+        keyword_total = len(self.retry_keywords)
+        retry_video_total = len(self.retry_videos)
+        total_units = max(1, keyword_total + (1 if retry_video_total else 0))
+
+        # 1) 执行关键词搜索与采集（交叉排除原任务已成功视频与已指定原关键词归属的失败视频）
+        reserved_retry_ids = set(self._retry_video_id_set)
+        excluded_ids = set(self.exclude_video_ids) - reserved_retry_ids
+        for keyword_index, keyword in enumerate(self.retry_keywords):
+            _check_stop()
+            self._update(
+                progress=self._progress(keyword_index, 0, total_units),
+                current_keyword=keyword,
+                message=f"正在搜索：{keyword}",
+            )
+            video_ids = self.search_keyword(page, keyword)
+            if not video_ids:
+                self._update()
+                continue
+            for video_index, video_id in enumerate(video_ids):
+                _check_stop()
+                if video_id in excluded_ids:
+                    self.skipped_videos.add(video_id)
+                    self.queued_videos.discard(video_id)
+                    self.total_stats["skipped_videos_dup"] = int(self.total_stats.get("skipped_videos_dup", 0)) + 1
+                    continue
+                if video_id in reserved_retry_ids:
+                    # 保留给指定失败视频阶段按原始关键词处理，避免被其他失败关键词抢占归属或重复处理
+                    self.queued_videos.discard(video_id)
+                    continue
+                if video_id in self.processed_videos:
+                    self.queued_videos.discard(video_id)
+                    self.total_stats["skipped_videos_dup"] = int(self.total_stats.get("skipped_videos_dup", 0)) + 1
+                    continue
+                self.queued_videos.discard(video_id)
+                self.processed_videos.add(video_id)
+                self._update(
+                    progress=self._progress(keyword_index, video_index, total_units),
+                    current_keyword=keyword,
+                    message=f"正在读取视频评论：{video_id}",
+                )
+                if video_page.is_closed():
+                    video_page = context.new_page()
+                    self._attach_network(video_page)
+                self._process_video(
+                    context, video_page, video_id, keyword,
+                    progress_after=self._progress(keyword_index, video_index + 1, total_units),
+                    label_prefix="已完成",
+                )
+                _sleep(random.uniform(self.delay_min, self.delay_max))
+            _sleep(random.uniform(2.5, 5.0))
+
+        # 2) 执行指定失败视频重试（保留每个视频各自的原始关键词）
+        if retry_video_total:
+            base_unit = keyword_total
+            for video_index, entry in enumerate(self.retry_videos):
+                _check_stop()
+                video_id = entry["video_id"]
+                orig_keyword = entry.get("keyword") or (self.keywords[0] if self.keywords else "")
+                if video_id in self.processed_videos:
+                    continue
+                self.queued_videos.discard(video_id)
+                self.processed_videos.add(video_id)
+                self.total_stats["search_hits"] = int(self.total_stats.get("search_hits", 0)) + 1
+                prog_before = min(96, max(1, int(((base_unit + (video_index / max(1, retry_video_total))) / total_units) * 96)))
+                prog_after = min(96, max(1, int(((base_unit + ((video_index + 1) / max(1, retry_video_total))) / total_units) * 96)))
+                self._update(
+                    progress=prog_before,
+                    current_keyword=orig_keyword,
+                    message=f"正在重试失败视频：{video_id}",
+                )
+                if video_page.is_closed():
+                    video_page = context.new_page()
+                    self._attach_network(video_page)
+                self._process_video(
+                    context, video_page, video_id, orig_keyword,
+                    progress_after=prog_after,
+                    label_prefix="已重试",
+                )
+                _sleep(random.uniform(self.delay_min, self.delay_max))
 
     def run(self) -> Dict[str, Any]:
         playwright = None
@@ -849,49 +1194,7 @@ class DouyinCollector:
             self._attach_network(video_page)
             self.total_stats["message"] = "浏览器已就绪，准备搜索"
             self._update()
-            keyword_total = len(self.keywords)
-            for keyword_index, keyword in enumerate(self.keywords):
-                _check_stop()
-                self._update(
-                    progress=self._progress(keyword_index, 0, keyword_total),
-                    current_keyword=keyword,
-                    message=f"正在搜索：{keyword}",
-                )
-                video_ids = self.search_keyword(page, keyword)
-                if not video_ids:
-                    if not self.search_videos:
-                        self.total_stats["errors"] = int(self.total_stats.get("errors", 0)) + 1
-                    self._update()
-                    continue
-                for video_index, video_id in enumerate(video_ids):
-                    _check_stop()
-                    self._update(
-                        progress=self._progress(keyword_index, video_index, keyword_total),
-                        current_keyword=keyword,
-                        message=f"正在读取视频评论：{video_id}",
-                    )
-                    if video_page.is_closed():
-                        video_page = context.new_page()
-                        self._attach_network(video_page)
-                    records = self.collect_video(context, video_id, page=video_page)
-                    if records:
-                        with db.session() as conn:
-                            stats = service.ingest_records(
-                                conn, records, task_id=self.task_id, commit_each=False
-                            )
-                        for key in ("new_leads", "updated_leads", "new_evidence", "skipped", "filtered_region"):
-                            self.total_stats[key] = int(self.total_stats.get(key, 0)) + int(stats.get(key, 0))
-                    self.total_stats["scanned_videos"] = int(self.total_stats.get("scanned_videos", 0)) + 1
-                    self.total_stats["comments_seen"] = int(self.total_stats.get("comments_seen", 0)) + len(records)
-                    self._update(
-                        progress=self._progress(keyword_index, video_index + 1, keyword_total),
-                        message=(
-                            f"已完成视频 {self.total_stats['scanned_videos']} 个，"
-                            f"累计评论 {self.total_stats['comments_seen']} 条"
-                        ),
-                    )
-                    _sleep(random.uniform(self.delay_min, self.delay_max))
-                _sleep(random.uniform(2.5, 5.0))
+            self._execute_plan(context, page, video_page)
             self.total_stats["progress"] = 100
             self.total_stats["message"] = "采集完成"
             self.total_stats["current_keyword"] = ""
@@ -929,7 +1232,9 @@ def run_task(task_id: int, log_path: Optional[Path] = None) -> int:
         service.update_task(
             conn, task_id, status="running", pid=os.getpid(), log_path=str(log_path), started=True,
             stats={
-                "progress": 1, "scanned_videos": 0, "comments_seen": 0,
+                "progress": 1, "search_hits": 0, "scanned_videos": 0,
+                "videos_attempted": 0, "videos_succeeded": 0, "videos_failed": 0,
+                "comments_seen": 0,
                 "new_leads": 0, "updated_leads": 0, "new_evidence": 0,
                 "skipped": 0, "filtered_region": 0, "skipped_videos_region": 0,
                 "skipped_videos_dup": 0, "replies_expanded": 0,
@@ -946,14 +1251,28 @@ def run_task(task_id: int, log_path: Optional[Path] = None) -> int:
         with db.session() as conn:
             service.update_task(
                 conn, task_id, status="stopped", finished=True,
+                failure_reason="用户手动停止任务",
+                failed_items=collector.failed_items,
                 stats={**collector.total_stats, "message": "任务已停止"},
             )
         log("任务已停止。")
         return 0
+    except LoginExpiredError as exc:
+        with db.session() as conn:
+            service.update_task(
+                conn, task_id, status="login_expired", finished=True,
+                error=str(exc), failure_reason=str(exc),
+                failed_items=collector.failed_items,
+                stats={**collector.total_stats, "message": "抖音登录态已失效，请重新登录后重试"},
+            )
+        log(f"登录失效：{exc}")
+        return 1
     except PlaywrightUnavailable as exc:
         with db.session() as conn:
             service.update_task(
-                conn, task_id, status="failed", finished=True, error=str(exc),
+                conn, task_id, status="failed", finished=True,
+                error=str(exc), failure_reason=str(exc),
+                failed_items=collector.failed_items,
                 stats={**collector.total_stats, "message": str(exc)},
             )
         log(str(exc))
@@ -961,7 +1280,9 @@ def run_task(task_id: int, log_path: Optional[Path] = None) -> int:
     except CaptchaTimeout as exc:
         with db.session() as conn:
             service.update_task(
-                conn, task_id, status="failed", finished=True, error=str(exc),
+                conn, task_id, status="waiting_verification", finished=True,
+                error=str(exc), failure_reason=str(exc),
+                failed_items=collector.failed_items,
                 stats={**collector.total_stats, "message": str(exc)},
             )
         log(str(exc))
@@ -971,20 +1292,30 @@ def run_task(task_id: int, log_path: Optional[Path] = None) -> int:
         traceback.print_exc()
         with db.session() as conn:
             service.update_task(
-                conn, task_id, status="failed", finished=True, error=detail[:500],
+                conn, task_id, status="failed", finished=True,
+                error=detail[:500], failure_reason=detail[:500],
+                failed_items=collector.failed_items,
                 stats={**collector.total_stats, "message": f"采集失败：{detail[:200]}"},
             )
         log(f"任务失败：{detail}")
         return 1
+    final_status, failure_reason, final_msg = service.evaluate_task_outcome(
+        final_stats, collector.failed_items
+    )
+    final_stats["message"] = final_msg
     with db.session() as conn:
         service.update_task(
-            conn, task_id, status="completed", finished=True, stats=final_stats, error="",
+            conn, task_id, status=final_status, finished=True,
+            stats=final_stats, error=failure_reason, failure_reason=failure_reason,
+            failed_items=collector.failed_items,
         )
     log(
-        f"任务完成：视频 {final_stats.get('scanned_videos', 0)} 个，评论 {final_stats.get('comments_seen', 0)} 条，"
+        f"任务结束（{service.TASK_STATUS_LABELS.get(final_status, final_status)}）："
+        f"视频 {final_stats.get('scanned_videos', 0)} 个，评论 {final_stats.get('comments_seen', 0)} 条，"
         f"新增线索 {final_stats.get('new_leads', 0)}，更新 {final_stats.get('updated_leads', 0)}，"
         f"跳过外省视频 {final_stats.get('skipped_videos_region', 0)} 个，跳过重复视频 {final_stats.get('skipped_videos_dup', 0)} 个，"
         f"展开回复 {final_stats.get('replies_expanded', 0)} 处，IP 属地筛选跳过 {final_stats.get('filtered_region', 0)} 条。"
+        + (f" 原因：{failure_reason}" if failure_reason else "")
     )
     return 0
 
