@@ -11,4 +11,5 @@ data/chrome-profile/
 data/server.log
 data/server.pid
 handoff/
+workbuddy-gateway/
 .DS_Store
