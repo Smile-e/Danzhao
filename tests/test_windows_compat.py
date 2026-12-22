@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import io
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess
@@ -12,6 +14,7 @@ import tempfile
 import unittest
 import urllib.request
 import zipfile
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -19,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app import __version__, platform_utils, stopflag  # noqa: E402
+from app import __version__, db, platform_utils, stopflag  # noqa: E402
 from scripts import build_windows_release, win_helper  # noqa: E402
 
 
@@ -232,18 +235,166 @@ class WindowsCompatTests(unittest.TestCase):
             }), encoding="utf-8")
 
             fake_proc = {"pid": 999999, "executable": sys.executable, "cmdline": f"{sys.executable} -m app.server"}
+            good_health = {
+                "ok": True,
+                "app": "单招线索雷达",
+                "pid": 999999,
+                "instance_id": "inst_stuck",
+                "root_dir": str(ROOT.resolve()),
+                "data_dir": str(data_dir.resolve()),
+                "db_path": str(db_path.resolve()),
+            }
             args = argparse.Namespace(host="127.0.0.1", port=59992, graceful_timeout=0.3)
             with mock.patch.object(win_helper, "PID_FILE", pid_file), \
                  mock.patch.object(win_helper, "SHUTDOWN_FLAG_FILE", stop_file), \
                  mock.patch.object(win_helper, "DATA_DIR", data_dir), \
                  mock.patch.object(win_helper, "DB_PATH", db_path), \
-                 mock.patch.object(win_helper, "fetch_health", return_value=None), \
+                 mock.patch.object(win_helper, "fetch_health", return_value=good_health), \
                  mock.patch.object(platform_utils, "get_process_identity", return_value=fake_proc), \
-                 mock.patch.object(platform_utils, "terminate_process_tree", return_value=None), \
+                 mock.patch.object(platform_utils, "terminate_process_tree", return_value=None) as kill_mock, \
                  mock.patch("os.kill", return_value=None):
                 rc = win_helper.cmd_stop(args)
             self.assertNotEqual(rc, 0)
+            self.assertEqual(kill_mock.call_count, 1)
             self.assertTrue(pid_file.exists(), "停止失败时必须保留 PID 文件")
+
+    def test_v132_wal_checkpoint_busy_and_exception_retry_and_nonzero_exit(self) -> None:
+        """v1.3.2边界1：WAL checkpoint busy=1 或异常时重试且不得误报安全落盘，停止返回非零退出码。"""
+        with tempfile.TemporaryDirectory(prefix="wal_busy_测试_") as td:
+            data_dir = Path(td) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            db_path = data_dir / "radar.db"
+            pid_file = data_dir / "server.pid"
+            stop_file = data_dir / "server.stop"
+            sqlite3.connect(str(db_path)).close()
+
+            # 1) 瞬时 busy=1 在第 2 次重试恢复为 busy=0 -> 成功
+            class _FakeConn:
+                def __init__(self, rows):
+                    self._rows = rows
+                def execute(self, sql):
+                    if "wal_checkpoint" in sql:
+                        val = self._rows.pop(0)
+                        if isinstance(val, Exception):
+                            raise val
+                        m = mock.Mock()
+                        m.fetchone.return_value = val
+                        return m
+                    return mock.Mock()
+                def close(self):
+                    pass
+
+            transient_rows = [(1, 5, 2), (0, 0, 0)]
+            with mock.patch("sqlite3.connect", side_effect=lambda *a, **kw: _FakeConn(transient_rows)):
+                res_ok = db.checkpoint_wal(db_path, retries=3, retry_delay=0.01)
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(res_ok["busy"], 0)
+            self.assertEqual(res_ok["attempts"], 2)
+
+            # 2) 持续 busy=1 重试耗尽 -> 必须 ok=False
+            always_busy = [(1, 8, 3), (1, 8, 3), (1, 8, 3)]
+            with mock.patch("sqlite3.connect", side_effect=lambda *a, **kw: _FakeConn(always_busy)):
+                res_busy = db.checkpoint_wal(db_path, retries=3, retry_delay=0.01)
+            self.assertFalse(res_busy["ok"])
+            self.assertEqual(res_busy["busy"], 1)
+            self.assertEqual(res_busy["attempts"], 3)
+
+            # 3) 执行异常重试耗尽 -> 必须 ok=False
+            always_err = [sqlite3.OperationalError("database is locked")] * 3
+            with mock.patch("sqlite3.connect", side_effect=lambda *a, **kw: _FakeConn(always_err)):
+                res_err = db.checkpoint_wal(db_path, retries=3, retry_delay=0.01)
+            self.assertFalse(res_err["ok"])
+            self.assertIn("执行异常", res_err["error"])
+
+            # 4) cmd_stop 遇到 WAL busy=1 时不得输出安全落盘成功，必须返回非零退出码
+            pid_file.write_text(json.dumps({
+                "pid": 888888,
+                "host": "127.0.0.1",
+                "port": 59993,
+                "app": "单招线索雷达",
+                "instance_id": "inst_wal_busy",
+                "root_dir": str(ROOT.resolve()),
+                "data_dir": str(data_dir.resolve()),
+                "db_path": str(db_path.resolve()),
+                "python_exe": os.path.abspath(sys.executable),
+            }), encoding="utf-8")
+            args = argparse.Namespace(host="127.0.0.1", port=59993, graceful_timeout=0.2)
+            buf = io.StringIO()
+            with redirect_stdout(buf), \
+                 mock.patch.object(win_helper, "PID_FILE", pid_file), \
+                 mock.patch.object(win_helper, "SHUTDOWN_FLAG_FILE", stop_file), \
+                 mock.patch.object(win_helper, "DATA_DIR", data_dir), \
+                 mock.patch.object(win_helper, "DB_PATH", db_path), \
+                 mock.patch.object(win_helper, "fetch_health", return_value=None), \
+                 mock.patch.object(platform_utils, "get_process_identity", return_value=None), \
+                 mock.patch.object(db, "checkpoint_wal", return_value={"ok": False, "busy": 1, "error": "busy=1"}):
+                rc = win_helper.cmd_stop(args)
+            out = buf.getvalue()
+            self.assertNotEqual(rc, 0)
+            self.assertNotIn("SQLite WAL 已安全落盘", out)
+            self.assertIn("SQLite WAL 安全落盘失败", out)
+
+    def test_v132_force_kill_requires_fresh_health_and_all_five_fields(self) -> None:
+        """v1.3.2边界2：强杀前必须重新拉取健康检查并严格匹配五项归属字段，不满足禁止强杀。"""
+        with tempfile.TemporaryDirectory(prefix="force_kill_guard_测试_") as td:
+            data_dir = Path(td) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            db_path = data_dir / "radar.db"
+            pid_file = data_dir / "server.pid"
+            stop_file = data_dir / "server.stop"
+            pid_payload = {
+                "pid": 777777,
+                "host": "127.0.0.1",
+                "port": 59994,
+                "app": "单招线索雷达",
+                "instance_id": "inst_fk",
+                "root_dir": str(ROOT.resolve()),
+                "data_dir": str(data_dir.resolve()),
+                "db_path": str(db_path.resolve()),
+                "python_exe": os.path.abspath(sys.executable),
+            }
+            fake_proc = {"pid": 777777, "executable": sys.executable, "cmdline": f"{sys.executable} -m app.server"}
+            base_health = {
+                "ok": True,
+                "app": "单招线索雷达",
+                "pid": 777777,
+                "instance_id": "inst_fk",
+                "root_dir": str(ROOT.resolve()),
+                "data_dir": str(data_dir.resolve()),
+                "db_path": str(db_path.resolve()),
+            }
+            bad_cases = [
+                ("健康检查不可达", None),
+                ("PID不匹配", {**base_health, "pid": 111111}),
+                ("instance_id不匹配", {**base_health, "instance_id": "other_inst"}),
+                ("root_dir不匹配", {**base_health, "root_dir": str(Path(td) / "other_root")}),
+                ("data_dir不匹配", {**base_health, "data_dir": str(Path(td) / "other_data")}),
+                ("db_path不匹配", {**base_health, "db_path": str(Path(td) / "other.db")}),
+                ("缺少db_path字段", {k: v for k, v in base_health.items() if k != "db_path"}),
+            ]
+            for label, fresh_health in bad_cases:
+                with self.subTest(case=label):
+                    pid_file.write_text(json.dumps(pid_payload), encoding="utf-8")
+                    args = argparse.Namespace(host="127.0.0.1", port=59994, graceful_timeout=0.05)
+                    # 首次健康检查正常，优雅停服超时后重新拉取健康检查返回异常/不匹配
+                    health_seq = [base_health, fresh_health]
+                    with mock.patch.object(win_helper, "PID_FILE", pid_file), \
+                         mock.patch.object(win_helper, "SHUTDOWN_FLAG_FILE", stop_file), \
+                         mock.patch.object(win_helper, "DATA_DIR", data_dir), \
+                         mock.patch.object(win_helper, "DB_PATH", db_path), \
+                         mock.patch.object(win_helper, "fetch_health", side_effect=health_seq) as fh_mock, \
+                         mock.patch.object(platform_utils, "get_process_identity", return_value=fake_proc), \
+                         mock.patch.object(platform_utils, "terminate_process_tree") as kill_mock, \
+                         mock.patch("os.kill", return_value=None):
+                        rc = win_helper.cmd_stop(args)
+                    self.assertNotEqual(rc, 0, f"{label} 必须返回非零")
+                    self.assertEqual(fh_mock.call_count, 2, f"{label} 强杀前必须重新拉取健康检查")
+                    kill_mock.assert_not_called()
+                    self.assertTrue(pid_file.exists(), f"{label} 禁止强杀时必须保留 PID 文件")
+
+        # 验证 4_停止系统.bat 不含笼统结束 python.exe 的提示
+        stop_bat = (ROOT / "windows" / "4_停止系统.bat").read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"结束.{0,8}python\.exe", stop_bat, flags=re.IGNORECASE))
 
     def test_strict_playwright_runtime_check_fails_when_missing_components(self) -> None:
         """返工3：严格校验 Playwright、greenlet、node(.exe)、cli.js，任一缺失不得判为正常。"""

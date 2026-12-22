@@ -28,28 +28,66 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
-def checkpoint_wal(db_path: Any = None) -> Dict[str, Any]:
-    """安全执行 SQLite WAL TRUNCATE 检查点，确保停服前全部数据落盘。"""
+def checkpoint_wal(
+    db_path: Any = None,
+    retries: int = 3,
+    retry_delay: float = 0.25,
+) -> Dict[str, Any]:
+    """安全执行 SQLite WAL TRUNCATE 检查点，带有限重试；busy!=0 或异常时严格返回 ok=False。"""
+    import time
+    from pathlib import Path
+
     target = DB_PATH if db_path is None else db_path
-    try:
-        from pathlib import Path
-        target_path = Path(target)
-        if not target_path.exists():
-            return {"ok": True, "skipped": True}
-        conn = sqlite3.connect(str(target_path), timeout=15)
+    target_path = Path(target)
+    if not target_path.exists():
+        return {"ok": True, "skipped": True, "busy": 0, "log": 0, "checkpointed": 0, "attempts": 0}
+
+    max_attempts = max(1, int(retries))
+    last_result: Dict[str, Any] = {"ok": False, "busy": 1, "error": "SQLite WAL 检查点未执行"}
+    for attempt in range(1, max_attempts + 1):
+        conn: sqlite3.Connection | None = None
         try:
+            conn = sqlite3.connect(str(target_path), timeout=15)
             conn.execute("PRAGMA busy_timeout = 15000")
             row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            return {
-                "ok": True,
-                "busy": int(row[0]) if row else 0,
-                "log": int(row[1]) if row else 0,
-                "checkpointed": int(row[2]) if row else 0,
+            busy = int(row[0]) if row is not None else 1
+            log_frames = int(row[1]) if row is not None else -1
+            checkpointed = int(row[2]) if row is not None else 0
+            if busy == 0 and (log_frames <= 0 or checkpointed >= log_frames):
+                return {
+                    "ok": True,
+                    "busy": 0,
+                    "log": log_frames,
+                    "checkpointed": checkpointed,
+                    "attempts": attempt,
+                }
+            last_result = {
+                "ok": False,
+                "busy": busy,
+                "log": log_frames,
+                "checkpointed": checkpointed,
+                "attempts": attempt,
+                "error": (
+                    f"SQLite WAL 检查点未完成（busy={busy}，log={log_frames}，"
+                    f"checkpointed={checkpointed}，已重试 {attempt}/{max_attempts} 次）"
+                ),
+            }
+        except Exception as exc:
+            last_result = {
+                "ok": False,
+                "busy": 1,
+                "attempts": attempt,
+                "error": f"SQLite WAL 检查点执行异常（第 {attempt}/{max_attempts} 次）：{exc}",
             }
         finally:
-            conn.close()
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        if attempt < max_attempts and retry_delay > 0:
+            time.sleep(retry_delay)
+    return last_result
 
 
 @contextmanager

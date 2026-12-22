@@ -235,7 +235,9 @@ def audit_zip(zip_path: Path) -> Dict[str, object]:
                 if b"\n" in raw.replace(b"\r\n", b""):
                     bat_issues.append(f"含非 CRLF 换行: {name}")
                 try:
-                    raw.decode("utf-8")
+                    bat_text = raw.decode("utf-8")
+                    if re.search(r"结束.{0,8}python\.exe", bat_text, flags=re.IGNORECASE):
+                        bat_issues.append(f"含笼统结束 python.exe 提示: {name}")
                 except UnicodeDecodeError:
                     bat_issues.append(f"非合法 UTF-8: {name}")
 

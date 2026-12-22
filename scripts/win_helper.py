@@ -553,10 +553,16 @@ def cmd_stop(args: argparse.Namespace) -> int:
                 f"[FAIL] PID {pid} 已退出，但当前目录实例仍在 http://{host}:{port} 响应，保留 PID 文件以便排查。"
             )
             return 1
-        db.checkpoint_wal(DB_PATH)
+        wal_res = db.checkpoint_wal(DB_PATH, retries=3, retry_delay=0.25)
         platform_utils.remove_pid_file(PID_FILE, expected_pid=pid)
         platform_utils.clear_stop_flag(SHUTDOWN_FLAG_FILE)
-        print(f"[INFO] 记录的进程 PID {pid} 已退出，已清理过期 PID 文件并确认数据库落盘。")
+        if not wal_res.get("ok") or int(wal_res.get("busy", 0)) != 0:
+            print(
+                f"[FAIL] 记录的进程 PID {pid} 已退出，但 SQLite WAL 安全落盘失败（{wal_res.get('error', 'busy')}）。"
+            )
+            print("       当前数据库可能仍被其他连接占用，请勿直接复制备份 radar.db，确认无占用后重试。")
+            return 1
+        print(f"[INFO] 记录的进程 PID {pid} 已退出，已清理过期 PID 文件且 SQLite WAL 已安全落盘。")
         return 0
 
     # 情况 C：进程存在但归属校验失败 -> 严格禁止误杀，保留 PID 文件并返回非零退出码
@@ -592,20 +598,31 @@ def cmd_stop(args: argparse.Namespace) -> int:
     while time.time() < graceful_deadline and _is_pid_running(pid):
         time.sleep(0.2)
 
-    # 若优雅退出超时，先二次校验归属，再执行进程树终止
+    # 若优雅退出超时，强制停止前必须重新获取健康检查并严格复核五项归属字段，无法确认时禁止强杀
     if _is_pid_running(pid):
+        fresh_proc = platform_utils.get_process_identity(pid)
+        fresh_health = fetch_health(host, port, timeout=1.5)
         still_owned, recheck_reason = platform_utils.verify_process_ownership(
-            pid_info, ROOT, DATA_DIR, DB_PATH
+            pid_info,
+            ROOT,
+            DATA_DIR,
+            DB_PATH,
+            proc_info=fresh_proc,
+            health_info=fresh_health,
+            require_health=True,
         )
-        if not still_owned:
-            platform_utils.clear_stop_flag(SHUTDOWN_FLAG_FILE)
-            print(f"[FAIL] 二次归属校验未通过（{recheck_reason}），已中止停止并保留 server.pid。")
-            return 1
-        print(f"[WARN] 优雅停止超时，正在终止已校验归属的服务进程树（PID {pid}）…")
-        platform_utils.terminate_process_tree(pid=pid, timeout=3.0)
-        kill_deadline = time.time() + 3.0
-        while time.time() < kill_deadline and _is_pid_running(pid):
-            time.sleep(0.2)
+        if recheck_reason != "not_running":
+            if not still_owned:
+                platform_utils.clear_stop_flag(SHUTDOWN_FLAG_FILE)
+                print(
+                    f"[FAIL] 强制停止前重新校验健康检查与实例归属未通过（{recheck_reason}），禁止强杀，已保留 server.pid。"
+                )
+                return 1
+            print(f"[WARN] 优雅停止超时，已通过实时健康检查与归属复核，正在终止服务进程树（PID {pid}）…")
+            platform_utils.terminate_process_tree(pid=pid, timeout=3.0)
+            kill_deadline = time.time() + 3.0
+            while time.time() < kill_deadline and _is_pid_running(pid):
+                time.sleep(0.2)
 
     # 最终核验：进程仍存活则视为停止失败，必须保留 PID 文件并返回非零退出码
     if _is_pid_running(pid):
@@ -613,15 +630,22 @@ def cmd_stop(args: argparse.Namespace) -> int:
         print(f"[FAIL] 服务进程 PID {pid} 停止失败（进程仍在运行），已保留 server.pid。")
         return 1
 
-    # 进程确认已退出后，再做一次 WAL 检查点兜底确保数据落盘，然后清理 PID 与停止标志
-    wal_res = db.checkpoint_wal(DB_PATH)
+    # 进程确认已退出后，执行带有限重试的 WAL 检查点；若 busy!=0 或异常不得报告落盘成功并返回非零
+    wal_res = db.checkpoint_wal(DB_PATH, retries=3, retry_delay=0.25)
     platform_utils.clear_stop_flag(SHUTDOWN_FLAG_FILE)
     platform_utils.remove_pid_file(PID_FILE, expected_pid=pid, expected_instance_id=instance_id)
     for flag in LOG_DIR.glob("stop-task-*.flag"):
         platform_utils.clear_stop_flag(flag)
 
-    wal_note = "SQLite WAL 已安全落盘" if wal_res.get("ok") else f"WAL 检查点提示：{wal_res.get('error', '')}"
-    print(f"[OK] 服务进程 PID {pid}（端口 {port}）已安全停止，{wal_note}。")
+    if not wal_res.get("ok") or int(wal_res.get("busy", 0)) != 0:
+        print(
+            f"[FAIL] 服务进程 PID {pid}（端口 {port}）已退出，但 SQLite WAL 安全落盘失败："
+            f"{wal_res.get('error', 'WAL 处于占用状态')}。"
+        )
+        print("       请勿直接复制备份 radar.db，确认无其他连接占用数据库后再次运行停止或检查脚本。")
+        return 1
+
+    print(f"[OK] 服务进程 PID {pid}（端口 {port}）已安全停止，SQLite WAL 已安全落盘。")
     return 0
 
 

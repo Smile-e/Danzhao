@@ -21,8 +21,8 @@ if exist "%APP_DIR%runtime\python\python.exe" (
 ) else if exist "%APP_DIR%.venv\Scripts\python.exe" (
   set "PY_EXE=%APP_DIR%.venv\Scripts\python.exe"
 ) else (
-  echo [失败] 未找到 Python 运行环境，无法自动停止服务。
-  echo        如需手动停止，请打开任务管理器结束运行中的 python.exe。
+  echo [失败] 未找到 Python 运行环境，无法校验实例归属并停止服务。
+  echo        请确认已将交付压缩包完整解压（保留 runtime 目录），切勿盲目结束系统中的其他进程。
   echo.
   popd >nul 2>&1
   pause

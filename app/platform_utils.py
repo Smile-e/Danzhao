@@ -281,8 +281,11 @@ def verify_process_ownership(
     expected_db_path: Union[str, Path],
     proc_info: Optional[Mapping[str, Any]] = None,
     health_info: Optional[Mapping[str, Any]] = None,
+    require_health: bool = False,
 ) -> Tuple[bool, str]:
-    """多因子校验 PID 归属：PID、进程路径、命令行、项目目录/数据目录与实例 ID 必须一致。"""
+    """多因子校验 PID 归属：PID、进程路径、命令行、项目目录/数据目录/数据库与实例 ID 必须一致。
+    当 require_health=True（例如强制终止前复核）时，必须拿到可达的健康检查响应且五项归属字段全部匹配。
+    """
     if not isinstance(pid_info, Mapping):
         return False, "PID 文件内容无效"
     try:
@@ -298,14 +301,14 @@ def verify_process_ownership(
     recorded_exe = str(pid_info.get("python_exe") or "").strip()
     recorded_instance = str(pid_info.get("instance_id") or "").strip()
 
-    if not recorded_root or not recorded_data or not recorded_exe or not recorded_instance:
-        return False, "PID 文件缺少进程路径、项目目录或实例归属字段，拒绝盲目终止"
+    if not recorded_root or not recorded_data or not recorded_db or not recorded_exe or not recorded_instance:
+        return False, "PID 文件缺少进程路径、项目/数据/数据库目录或实例归属字段，拒绝盲目终止"
 
     if normalize_path(recorded_root) != normalize_path(expected_root):
         return False, f"项目目录不匹配（PID记录={recorded_root}，当前={expected_root}）"
     if normalize_path(recorded_data) != normalize_path(expected_data_dir):
         return False, f"数据目录不匹配（PID记录={recorded_data}，当前={expected_data_dir}）"
-    if recorded_db and normalize_path(recorded_db) != normalize_path(expected_db_path):
+    if normalize_path(recorded_db) != normalize_path(expected_db_path):
         return False, f"数据库路径不匹配（PID记录={recorded_db}，当前={expected_db_path}）"
 
     actual = dict(proc_info) if proc_info is not None else get_process_identity(pid)
@@ -323,19 +326,34 @@ def verify_process_ownership(
     if "app.server" not in actual_cmd:
         return False, f"进程命令行不是单招线索雷达服务（实际={actual_cmd[:120]}）"
 
-    if isinstance(health_info, Mapping) and health_info.get("ok") is True:
+    has_valid_health = isinstance(health_info, Mapping) and health_info.get("ok") is True
+    if require_health and not has_valid_health:
+        return False, "健康检查不可达或响应异常，无法确认实时实例归属，禁止强制终止"
+
+    if has_valid_health:
         h_instance = str(health_info.get("instance_id") or "").strip()
         h_root = str(health_info.get("root_dir") or "").strip()
         h_data = str(health_info.get("data_dir") or "").strip()
-        h_pid = health_info.get("pid")
+        h_db = str(health_info.get("db_path") or "").strip()
+        h_pid_raw = health_info.get("pid")
+        try:
+            h_pid = int(h_pid_raw) if h_pid_raw is not None else 0
+        except (TypeError, ValueError):
+            h_pid = 0
+
+        if require_health and not (h_pid > 0 and h_instance and h_root and h_data and h_db):
+            return False, "健康检查缺少 PID/instance_id/root_dir/data_dir/db_path 归属字段，禁止强制终止"
+
         if h_instance and h_instance != recorded_instance:
             return False, "目标端口响应的实例 ID 与当前目录不一致"
-        if h_pid is not None and int(h_pid) != pid:
+        if h_pid > 0 and h_pid != pid:
             return False, f"目标端口响应的 PID({h_pid}) 与记录 PID({pid}) 不一致"
         if h_root and normalize_path(h_root) != normalize_path(expected_root):
             return False, "目标端口响应的项目目录与当前目录不一致"
         if h_data and normalize_path(h_data) != normalize_path(expected_data_dir):
             return False, "目标端口响应的数据目录与当前目录不一致"
+        if h_db and normalize_path(h_db) != normalize_path(expected_db_path):
+            return False, "目标端口响应的数据库路径与当前目录不一致"
 
     return True, "verified"
 
