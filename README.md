@@ -22,8 +22,13 @@
 
 这套逻辑更接近真实业务：在「湖南单招怎么报名」视频下问「我中专明年毕业，能报哪些学校」的人，比点赞或泛泛浏览的人更值得优先联系。
 
-## 已实现的功能（v1.2.0-p1-07）
+## 已实现的功能（v1.3.0-p1-08）
 
+- **意向评分体系重构（P1-08，新旧并行对比）**：
+  - 新增独立 100 分制评分引擎 `app/scoring_v4.py`：7 大可配置维度（个性化升学需求 25、明确报考意愿 20、目标届别 15、院校与专业需求 15、学生/家长身份 10、实际行动阶段 10、多次有效咨询 5，总和严格等于 100，严格整数校验禁止小数静默截断）与可调 S/A/B/C 四级阈值（默认 75/50/25）。
+  - 深化口语化自然语言识别（分数择校、录取机会、报考资格、专业推荐、家长咨询等），按单条评论独立匹配（禁止跨评论拼接误触发，问号有无不造成分差），明确届别优先于年级与相对时间推断（缺真实发布时间不凭相对时间强行定届，视频标题年份不计入个人届别）。
+  - 严格负向与封顶保护：纯数字/互动口令封顶 C；纯资料领取（含礼貌「可以吗」及无实质升学问题的家长/届别开场）硬拦截不入 S/A；营销机构、创作者、已录取（精准排除疑问/否定/假设句）与明确拒绝单招（保护「不想去民办想走公办单招」等正常需求）设置扣分并封顶 C；地域仅用于筛选，不参与意向加分。
+  - 保留旧评分引擎 `app/scoring.py`（`v3-legacy` 默认激活）完全不变，新增 `scoring_rule_versions` 规则版本管理、一键回退旧版、无写入文本试算沙盒、新旧并行对比看板（KPI、3×4 等级迁移矩阵、7 维明细解释、与人工标注对照）及详情抽屉只读预览，严格遵守盲标模式隐藏规则。
 - **人工标注与评分准确率评估（P1-07）**：
   - 独立 `lead_annotations` 表持久化六类人工标签（高意向 / 普通咨询 / 无效线索 / 同行机构 / 非目标学生 / 无法判断）、备注、标注人与修订号；重新评分、重复采集、修改跟进/联系方式及过期清理均不覆盖或删除人工标注。
   - 新增「标注评估」视图：按当前省份且仅统计真实数据（隔离演示与已软删线索），展示标注进度、覆盖率、有效标注数（已标注 − 无法判断）、A/B/C 各自动等级高意向精确率、误判（自动 A 且人工明确判为非高意向，“无法判断”单列不计入误判与精确率分母）与漏判（自动 B/C 且人工标为高意向）。
@@ -255,7 +260,11 @@ curl -X POST http://127.0.0.1:8765/api/ingest \
 | `GET` | `/api/leads` | 线索列表，支持 `q / grade / persona / need_type / year_tag / status / data_mode / has_contact / region / keyword / min_score / hide_noise / hide_creator / due_follow / deleted / annotation / annotation_label / blind / sort / page / page_size` |
 | `GET/PUT/PATCH/DELETE` | `/api/leads/<id>/annotation` | 读取、新增/更新（递增修订号）或清除单条线索人工标注 |
 | `GET` | `/api/annotations/evaluation` | 人工标注进度与自动评分准确率评估（支持 `blind=1`，仅统计未删除真实线索） |
-| `GET/POST` | `/api/annotations/sample` | B/C 分层可复现随机抽样（支持 `grade / limit / seed / only_unannotated / blind`） |
+| `GET` | `/api/annotations/sample` | B/C 分层可复现随机抽样（支持 `grade / limit / seed / only_unannotated / blind`） |
+| `GET/POST` | `/api/scoring/versions` | 查询或保存评分规则版本（严格整数权重与阈值校验） |
+| `POST` | `/api/scoring/versions/<id>/rollback`、`/api/scoring/rollback-legacy` | 切换指定规则版本或一键回退至 `v3-legacy` |
+| `POST` | `/api/scoring/evaluate-text` | 无写入文本评分试算沙盒（支持指定 `version_id`） |
+| `GET` | `/api/scoring/compare` | 新旧评分只读并行对比、等级迁移矩阵与 7 维评分明细 |
 | `GET` | `/api/leads/trash` | 回收站线索列表 |
 | `PATCH` / `DELETE` | `/api/leads/<id>` | 更新跟进状态/备注/回访/人工联系方式/机构纠偏，或移入回收站 |
 | `POST` | `/api/leads/<id>/restore`、`/api/leads/restore`、`/api/leads/trash/purge` | 从回收站恢复或彻底删除回收站线索 |
@@ -276,7 +285,8 @@ curl -X POST http://127.0.0.1:8765/api/ingest \
 app/
   server.py       本地 HTTP 服务、API 路由、任务进程管理
   service.py      线索合并入库、评分重算、筛选、导出、关键词与任务逻辑
-  scoring.py      意向评分规则、地域识别、手机号/微信/QQ 提取
+  scoring.py      旧版意向评分规则（v3-legacy 基线）、地域识别、联系方式提取
+  scoring_v4.py   独立 100 分制意向评分引擎（v4，7 维配置、S/A/B/C 分级与细粒度解释）
   db.py           SQLite 表结构、默认设置、种子关键词
   worker.py       采集任务子进程入口（演示任务 / 真实任务）
   demo.py         40 位合成用户、43 条合成评论与演示任务
@@ -293,6 +303,7 @@ tests/
   test_api.py         HTTP 接口与演示任务端到端测试
   test_collector.py   采集器响应解析与去重测试
   test_annotations.py 人工标注、评估统计、盲标脱敏、分层抽样与并发保护测试
+  test_scoring_v4.py  v4 100分制评分引擎、自然语言边界、版本管理与只读并行对比测试
 data/
   radar.db        SQLite 数据库（运行时生成）
   logs/           任务日志
@@ -308,7 +319,9 @@ start.sh          一站式启动脚本
 ./start.sh doctor
 ```
 
-当前自动化测试共 **114 项**（运行于独立临时测试库，不影响真实数据），覆盖：
+当前自动化测试共 **132 项**（运行于独立临时测试库，不影响真实数据），覆盖：
+
+- v4 100 分制评分引擎 7 维权重/阈值严格整数校验、自然语言识别与边界防护（已录取疑问/否定/假设免误杀、明确拒绝单招、资料领取硬拦截、届别优先级与无发布时间保护、跨评论独立匹配、无问号分差）、规则版本管理与一键回退、只读并行对比与盲标隐藏；
 
 - 人工标注六类标签 CRUD、修订号递增、与自动重评/重复采集/跟进修改解耦、过期清理默认保护及彻底删除级联清理；
 - 评分准确率评估口径（有效标注、高意向精确率、误判/漏判、“无法判断”单列、演示与外省/软删隔离）、盲标全链路脱敏与筛选禁用、可复现分层随机抽样；

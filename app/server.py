@@ -464,6 +464,49 @@ class RadarHandler(BaseHTTPRequestHandler):
                 )
             self._json({"ok": True, **result})
             return
+        # P1-08 评分体系重构：规则版本管理、一键回退、文本沙盒试算与新旧并行对比
+        if method == "GET" and path == "/api/scoring/versions":
+            with db.session() as conn:
+                self._json({"ok": True, **service.list_scoring_versions(conn)})
+            return
+        if method == "POST" and path == "/api/scoring/versions":
+            with db.session() as conn:
+                result = service.create_scoring_version(conn, payload)
+            self._json({"ok": True, **result})
+            return
+        match = re.fullmatch(r"/api/scoring/versions/(\d+)/(?:rollback|activate)", path)
+        if match and method == "POST":
+            version_id = int(match.group(1))
+            with db.session() as conn:
+                result = service.rollback_scoring_version(conn, version_id)
+            self._json({"ok": True, **result})
+            return
+        if method == "POST" and path == "/api/scoring/rollback-legacy":
+            with db.session() as conn:
+                result = service.rollback_scoring_version(conn, "v3-legacy")
+            self._json({"ok": True, **result})
+            return
+        if method == "POST" and path == "/api/scoring/evaluate-text":
+            with db.session() as conn:
+                result = service.evaluate_scoring_text(conn, payload)
+            self._json({"ok": True, **result})
+            return
+        if method == "GET" and path == "/api/scoring/compare":
+            with db.session() as conn:
+                result = service.compare_scoring(
+                    conn,
+                    version_id=query.get("version_id") or None,
+                    data_mode=query.get("data_mode") or None,
+                    change_type=query.get("change_type") or None,
+                    legacy_grade=query.get("legacy_grade") or None,
+                    new_grade=query.get("new_grade") or None,
+                    query=query.get("q") or None,
+                    page=self._int_param(query, "page", 1) or 1,
+                    page_size=self._int_param(query, "page_size", 20) or 20,
+                    blind=query.get("blind") if query.get("blind") in ("1", "true") else None,
+                )
+            self._json({"ok": True, **result})
+            return
         match = re.fullmatch(r"/api/leads/(\d+)/restore", path)
         if match and method == "POST":
             lead_id = int(match.group(1))
@@ -476,7 +519,15 @@ class RadarHandler(BaseHTTPRequestHandler):
             lead_id = int(match.group(1))
             if method == "GET":
                 with db.session() as conn:
-                    self._json({"ok": True, "lead": service.get_lead(conn, lead_id, blind=query.get("blind"))})
+                    self._json({
+                        "ok": True,
+                        "lead": service.get_lead(
+                            conn,
+                            lead_id,
+                            blind=query.get("blind"),
+                            version_id=query.get("version_id") or None,
+                        ),
+                    })
                 return
             if method == "PATCH":
                 with db.session() as conn:

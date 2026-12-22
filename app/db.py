@@ -197,6 +197,19 @@ CREATE TABLE IF NOT EXISTS lead_annotations (
     revision INTEGER NOT NULL DEFAULT 1
 );
 
+-- 评分规则版本（P1-08）：独立保存旧版 v3 与新版 v4 100分制配置，支持版本管理与一键回退。
+CREATE TABLE IF NOT EXISTS scoring_rule_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    version_code TEXT NOT NULL UNIQUE,
+    engine TEXT NOT NULL CHECK(engine IN ('v3','v4')),
+    name TEXT NOT NULL,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    note TEXT NOT NULL DEFAULT '',
+    is_builtin INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_leads_score ON leads(score DESC);
 CREATE INDEX IF NOT EXISTS idx_leads_grade ON leads(grade);
 CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status);
@@ -209,6 +222,7 @@ CREATE INDEX IF NOT EXISTS idx_evidences_lead_time ON evidences(lead_id, capture
 CREATE INDEX IF NOT EXISTS idx_follow_logs_lead ON follow_logs(lead_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_lead_annotations_label ON lead_annotations(label);
+CREATE INDEX IF NOT EXISTS idx_scoring_versions_active ON scoring_rule_versions(is_active, id DESC);
 """
 
 
@@ -325,9 +339,48 @@ def init_db() -> None:
             conn.execute(
                 "INSERT OR REPLACE INTO settings(key, value) VALUES ('scoring_version', '3')"
             )
+        # 幂等初始化内置评分规则版本（默认保持 v3-legacy 为激活基线，不覆盖历史数据）
+        from .scoring_v4 import (
+            DEFAULT_V4_VERSION_CODE,
+            ENGINE_V3,
+            ENGINE_V4,
+            LEGACY_V3_VERSION_CODE,
+            default_v4_config,
+        )
+        has_active = conn.execute(
+            "SELECT 1 FROM scoring_rule_versions WHERE is_active = 1 LIMIT 1"
+        ).fetchone() is not None
+        now_ts = now_iso()
+        conn.execute(
+            "INSERT OR IGNORE INTO scoring_rule_versions "
+            "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+            (
+                LEGACY_V3_VERSION_CODE,
+                ENGINE_V3,
+                "旧版评分引擎（v3 基线）",
+                json.dumps({"grade_a": 32, "grade_b": 16}, ensure_ascii=False),
+                "保留既有 A/B/C 评分规则作为基线，支持随时一键回退",
+                0 if has_active else 1,
+                now_ts,
+            ),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO scoring_rule_versions "
+            "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 1, 0, ?)",
+            (
+                DEFAULT_V4_VERSION_CODE,
+                ENGINE_V4,
+                "新版 100 分制引擎（默认权重）",
+                json.dumps(default_v4_config(), ensure_ascii=False),
+                "7 维 100 分制（25/20/15/15/10/10/5），S/A/B/C 四级（75/50/25），地域独立筛选不加分",
+                now_ts,
+            ),
+        )
 
 
-INTERNAL_META_KEYS = {"schema_ready", "scoring_version"}
+INTERNAL_META_KEYS = {"schema_ready", "scoring_version", "compare_v4_version_id"}
 
 
 def get_meta(conn: sqlite3.Connection, key: str, default: Any = None) -> Any:

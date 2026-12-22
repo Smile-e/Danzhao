@@ -27,6 +27,19 @@ from .scoring import (
     region_matches_province,
     score_lead,
 )
+from .scoring_v4 import (
+    DEFAULT_V4_VERSION_CODE,
+    DIMENSION_META,
+    DIMENSION_ORDER,
+    ENGINE_V3,
+    ENGINE_V4,
+    LEGACY_V3_VERSION_CODE,
+    V4_GRADES,
+    classify_grade_change,
+    default_v4_config,
+    score_lead_v4,
+    validate_v4_config,
+)
 from .xlsx import XlsxBuilder
 
 
@@ -77,6 +90,7 @@ GRADES = ("A", "B", "C")
 BLIND_HIDDEN_FIELDS = (
     "score", "grade", "signals", "advice", "scripts", "persona", "need_type",
     "year_tag", "tags", "is_creator", "is_noise", "manual_creator", "summary_text",
+    "v4_preview",
 )
 
 
@@ -947,7 +961,12 @@ def list_leads(
     }
 
 
-def get_lead(conn: sqlite3.Connection, lead_id: int, blind: Optional[Any] = None) -> Dict[str, Any]:
+def get_lead(
+    conn: sqlite3.Connection,
+    lead_id: int,
+    blind: Optional[Any] = None,
+    version_id: Optional[Any] = None,
+) -> Dict[str, Any]:
     row = conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
     if not row:
         raise ServiceError("线索不存在")
@@ -972,6 +991,14 @@ def get_lead(conn: sqlite3.Connection, lead_id: int, blind: Optional[Any] = None
     item["annotation"] = _serialize_annotation(annotation)
     if _truthy(blind):
         _strip_blind_fields(item)
+    else:
+        v4_ver = None
+        if version_id not in (None, ""):
+            try:
+                v4_ver = _get_compare_v4_version(conn, version_id)
+            except ServiceError:
+                v4_ver = None
+        item["v4_preview"] = _score_lead_v4_preview(conn, row, item["evidences"], settings, v4_version=v4_ver)
     return item
 
 
@@ -2419,3 +2446,589 @@ def save_settings(conn: sqlite3.Connection, changes: Dict[str, Any]) -> Dict[str
 def health(conn: sqlite3.Connection) -> Dict[str, Any]:
     conn.execute("SELECT 1").fetchone()
     return {"ok": True, "app": APP_NAME, "db": "ok"}
+
+
+# ==================== P1-08 意向评分体系重构（并行对比 / 版本管理 / 一键回退） ====================
+
+
+def _serialize_scoring_version(row: sqlite3.Row) -> Dict[str, Any]:
+    item = dict(row)
+    raw_cfg = _parse_json(item.pop("config_json", "{}"), {})
+    if item.get("engine") == ENGINE_V4:
+        try:
+            cfg = validate_v4_config(raw_cfg)
+        except ValueError:
+            cfg = default_v4_config()
+    else:
+        cfg = raw_cfg if isinstance(raw_cfg, dict) else {"grade_a": 32, "grade_b": 16}
+    return {
+        "id": int(item["id"]),
+        "version_code": str(item["version_code"]),
+        "engine": str(item["engine"]),
+        "name": str(item["name"]),
+        "config": cfg,
+        "note": str(item.get("note") or ""),
+        "is_builtin": bool(item.get("is_builtin")),
+        "is_active": bool(item.get("is_active")),
+        "created_at": str(item.get("created_at") or ""),
+    }
+
+
+def _ensure_builtin_scoring_versions(conn: sqlite3.Connection) -> None:
+    has_any = conn.execute("SELECT 1 FROM scoring_rule_versions LIMIT 1").fetchone()
+    if has_any:
+        return
+    now_ts = _now()
+    conn.execute(
+        "INSERT OR IGNORE INTO scoring_rule_versions "
+        "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
+        "VALUES (?, ?, ?, ?, ?, 1, 1, ?)",
+        (
+            LEGACY_V3_VERSION_CODE,
+            ENGINE_V3,
+            "旧版评分引擎（v3 基线）",
+            json.dumps({"grade_a": 32, "grade_b": 16}, ensure_ascii=False),
+            "保留既有 A/B/C 评分规则作为基线，支持随时一键回退",
+            now_ts,
+        ),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO scoring_rule_versions "
+        "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
+        "VALUES (?, ?, ?, ?, ?, 1, 0, ?)",
+        (
+            DEFAULT_V4_VERSION_CODE,
+            ENGINE_V4,
+            "新版 100 分制引擎（默认权重）",
+            json.dumps(default_v4_config(), ensure_ascii=False),
+            "7 维 100 分制（25/20/15/15/10/10/5），S/A/B/C 四级（75/50/25），地域独立筛选不加分",
+            now_ts,
+        ),
+    )
+
+
+def _get_compare_v4_version(conn: sqlite3.Connection, version_id: Optional[Any] = None) -> Dict[str, Any]:
+    """获取用于并行对比的 v4 规则版本（优先显式 version_id → 激活 v4 → 上次对比 v4 → 默认 v4.0）。"""
+    _ensure_builtin_scoring_versions(conn)
+    if version_id not in (None, ""):
+        try:
+            vid = int(version_id)
+        except (TypeError, ValueError):
+            raise ServiceError("规则版本 ID 必须是整数")
+        row = conn.execute("SELECT * FROM scoring_rule_versions WHERE id = ?", (vid,)).fetchone()
+        if not row:
+            raise ServiceError("评分规则版本不存在")
+        if str(row["engine"]) != ENGINE_V4:
+            raise ServiceError("并行对比的新引擎规则版本必须是 v4 版本")
+        return _serialize_scoring_version(row)
+
+    active_v4 = conn.execute(
+        "SELECT * FROM scoring_rule_versions WHERE is_active = 1 AND engine = ? ORDER BY id DESC LIMIT 1",
+        (ENGINE_V4,),
+    ).fetchone()
+    if active_v4:
+        return _serialize_scoring_version(active_v4)
+
+    saved_compare_id = db.get_meta(conn, "compare_v4_version_id")
+    if saved_compare_id:
+        row = conn.execute(
+            "SELECT * FROM scoring_rule_versions WHERE id = ? AND engine = ?",
+            (int(saved_compare_id), ENGINE_V4),
+        ).fetchone()
+        if row:
+            return _serialize_scoring_version(row)
+
+    fallback = conn.execute(
+        "SELECT * FROM scoring_rule_versions WHERE version_code = ? LIMIT 1",
+        (DEFAULT_V4_VERSION_CODE,),
+    ).fetchone()
+    if not fallback:
+        fallback = conn.execute(
+            "SELECT * FROM scoring_rule_versions WHERE engine = ? ORDER BY id DESC LIMIT 1",
+            (ENGINE_V4,),
+        ).fetchone()
+    return _serialize_scoring_version(fallback)
+
+
+def list_scoring_versions(conn: sqlite3.Connection) -> Dict[str, Any]:
+    _ensure_builtin_scoring_versions(conn)
+    rows = conn.execute(
+        "SELECT * FROM scoring_rule_versions ORDER BY is_active DESC, is_builtin ASC, id DESC"
+    ).fetchall()
+    versions = [_serialize_scoring_version(r) for r in rows]
+    active_version = next((v for v in versions if v["is_active"]), None)
+    if active_version is None and versions:
+        active_version = versions[0]
+    active_v4_version = _get_compare_v4_version(conn)
+    return {
+        "versions": versions,
+        "active_version": active_version,
+        "active_v4_version": active_v4_version,
+        "default_v4_config": default_v4_config(),
+        "dimension_meta": [DIMENSION_META[k] for k in DIMENSION_ORDER],
+    }
+
+
+def create_scoring_version(conn: sqlite3.Connection, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """创建并保存一个新的 v4 评分规则版本（绝不覆盖历史旧评分和人工标注）。"""
+    if not isinstance(payload, dict):
+        raise ServiceError("规则版本内容格式错误")
+    _ensure_builtin_scoring_versions(conn)
+
+    raw_config = payload.get("config") if isinstance(payload.get("config"), dict) else {
+        "weights": payload.get("weights"),
+        "thresholds": payload.get("thresholds"),
+    }
+    try:
+        validated = validate_v4_config(raw_config)
+    except ValueError as exc:
+        raise ServiceError(str(exc))
+
+    custom_count = int(
+        conn.execute(
+            "SELECT COUNT(*) AS c FROM scoring_rule_versions WHERE engine = ? AND is_builtin = 0",
+            (ENGINE_V4,),
+        ).fetchone()["c"]
+    )
+    raw_code = _clean_text(payload.get("version_code"), 40)
+    if raw_code:
+        if not re.fullmatch(r"[A-Za-z0-9._-]{2,40}", raw_code):
+            raise ServiceError("版本代号仅支持字母、数字、点、横线和下划线（2–40 位）")
+        version_code = raw_code
+    else:
+        seq = custom_count + 1
+        while True:
+            candidate = f"v4.{seq}"
+            exists = conn.execute(
+                "SELECT 1 FROM scoring_rule_versions WHERE version_code = ?", (candidate,)
+            ).fetchone()
+            if not exists:
+                version_code = candidate
+                break
+            seq += 1
+
+    if conn.execute("SELECT 1 FROM scoring_rule_versions WHERE version_code = ?", (version_code,)).fetchone():
+        raise ServiceError(f"版本代号「{version_code}」已存在")
+
+    name = _clean_text(payload.get("name"), 80) or f"自定义规则 {version_code}"
+    note = _clean_text(payload.get("note"), 300)
+    activate = _truthy(payload.get("activate"))
+
+    if activate:
+        conn.execute("UPDATE scoring_rule_versions SET is_active = 0")
+
+    cursor = conn.execute(
+        "INSERT INTO scoring_rule_versions "
+        "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
+        "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+        (
+            version_code,
+            ENGINE_V4,
+            name,
+            json.dumps(validated, ensure_ascii=False),
+            note,
+            1 if activate else 0,
+            _now(),
+        ),
+    )
+    new_id = int(cursor.lastrowid)
+    db.set_meta(conn, "compare_v4_version_id", new_id)
+    row = conn.execute("SELECT * FROM scoring_rule_versions WHERE id = ?", (new_id,)).fetchone()
+    return {
+        "version": _serialize_scoring_version(row),
+        **list_scoring_versions(conn),
+    }
+
+
+def rollback_scoring_version(conn: sqlite3.Connection, target: Any) -> Dict[str, Any]:
+    """一键回退/切换到指定规则版本（支持传 ID 或 version_code，绝不覆盖旧评分或人工标注）。"""
+    _ensure_builtin_scoring_versions(conn)
+    prev_row = conn.execute(
+        "SELECT * FROM scoring_rule_versions WHERE is_active = 1 ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    previous_version = _serialize_scoring_version(prev_row) if prev_row else None
+
+    row = None
+    if isinstance(target, int) or (isinstance(target, str) and target.strip().isdigit()):
+        row = conn.execute("SELECT * FROM scoring_rule_versions WHERE id = ?", (int(target),)).fetchone()
+    else:
+        code = _clean_text(target, 40)
+        if code:
+            row = conn.execute("SELECT * FROM scoring_rule_versions WHERE version_code = ?", (code,)).fetchone()
+    if not row:
+        raise ServiceError("目标评分规则版本不存在")
+
+    conn.execute("UPDATE scoring_rule_versions SET is_active = 0")
+    conn.execute("UPDATE scoring_rule_versions SET is_active = 1 WHERE id = ?", (int(row["id"]),))
+    if str(row["engine"]) == ENGINE_V4:
+        db.set_meta(conn, "compare_v4_version_id", int(row["id"]))
+
+    updated = conn.execute("SELECT * FROM scoring_rule_versions WHERE id = ?", (int(row["id"]),)).fetchone()
+    return {
+        "version": _serialize_scoring_version(updated),
+        "previous_version": previous_version,
+        **list_scoring_versions(conn),
+    }
+
+
+def _score_lead_v4_preview(
+    conn: sqlite3.Connection,
+    lead_row: sqlite3.Row,
+    evidences: List[Dict[str, Any]],
+    settings: Dict[str, Any],
+    v4_version: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    ver = v4_version or _get_compare_v4_version(conn)
+    manual_creator = lead_row["manual_creator"] if "manual_creator" in lead_row.keys() else None
+    if manual_creator is not None:
+        effective_creator = bool(manual_creator)
+    else:
+        effective_creator = bool(lead_row["is_creator"]) if "is_creator" in lead_row.keys() else False
+    result = score_lead_v4(
+        evidences,
+        settings,
+        v4_config=ver["config"],
+        is_creator=effective_creator,
+        version_code=ver["version_code"],
+    )
+    result["rule_version_id"] = ver["id"]
+    result["rule_version_name"] = ver["name"]
+    result["grade_change"] = classify_grade_change(str(lead_row["grade"] or "C"), result["grade"])
+    result["score_delta"] = int(result["score"]) - int(lead_row["score"] or 0)
+    return result
+
+
+def evaluate_scoring_text(conn: sqlite3.Connection, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """无写入文本试算沙盒：对单条或多条评论并行输出旧版 v3 与新版 v4 100分制结果。"""
+    if not isinstance(payload, dict):
+        raise ServiceError("试算请求格式错误")
+    settings = db.get_settings(conn)
+    comments_raw = payload.get("comments")
+    texts: List[str] = []
+    if isinstance(comments_raw, list):
+        texts = [_clean_text(item, 2000) for item in comments_raw if _clean_text(item, 2000)]
+    text_single = _clean_text(payload.get("text"), 2000)
+    if text_single and not texts:
+        texts = [text_single]
+    if not texts:
+        raise ServiceError("请输入至少一条待试算的评论内容")
+
+    nickname = _clean_text(payload.get("nickname"), 80) or "试算用户"
+    author_region = _clean_text(payload.get("author_region"), 40)
+    video_title = _clean_text(payload.get("video_title"), 200)
+    comment_published_at = _clean_text(payload.get("comment_published_at"), 40)
+    is_creator_raw = payload.get("is_creator")
+    is_creator = None if is_creator_raw is None else _truthy(is_creator_raw)
+
+    evidences = [
+        {
+            "text": t,
+            "nickname": nickname,
+            "author_region": author_region,
+            "video_title": video_title,
+            "comment_published_at": comment_published_at,
+        }
+        for t in texts
+    ]
+
+    v4_version = _get_compare_v4_version(conn, payload.get("version_id"))
+    if payload.get("v4_config") is not None:
+        try:
+            v4_cfg = validate_v4_config(payload.get("v4_config"))
+        except ValueError as exc:
+            raise ServiceError(str(exc))
+        version_code = (
+            v4_version["version_code"]
+            if v4_cfg == v4_version["config"]
+            else f"{v4_version['version_code']}-preview"
+        )
+    else:
+        v4_cfg = v4_version["config"]
+        version_code = v4_version["version_code"]
+
+    legacy_res = score_lead(evidences, settings, is_creator=is_creator)
+    v4_res = score_lead_v4(
+        evidences,
+        settings,
+        v4_config=v4_cfg,
+        is_creator=is_creator,
+        version_code=version_code,
+    )
+    return {
+        "rule_version": v4_version,
+        "legacy": {
+            "engine": ENGINE_V3,
+            "score": int(legacy_res["score"]),
+            "grade": str(legacy_res["grade"]),
+            "signals": legacy_res["signals"],
+            "persona": legacy_res["persona"],
+            "need_type": legacy_res["need_type"],
+            "year_tag": legacy_res["year_tag"],
+            "is_noise": bool(legacy_res["is_noise"]),
+            "ip_location": legacy_res["ip_location"],
+            "mentioned_region": legacy_res["mentioned_region"],
+            "college_region": legacy_res["college_region"],
+        },
+        "v4": v4_res,
+        "grade_change": classify_grade_change(str(legacy_res["grade"]), str(v4_res["grade"])),
+        "score_delta": int(v4_res["score"]) - int(legacy_res["score"]),
+    }
+
+
+def compare_scoring(
+    conn: sqlite3.Connection,
+    version_id: Optional[Any] = None,
+    data_mode: Optional[str] = None,
+    change_type: Optional[str] = None,
+    legacy_grade: Optional[str] = None,
+    new_grade: Optional[str] = None,
+    query: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 20,
+    blind: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """只读并行对比：保留旧评分，不写回 leads 表，输出新旧评分明细、等级变化统计与转移矩阵。"""
+    settings = db.get_settings(conn)
+    version_meta = list_scoring_versions(conn)
+    v4_version = _get_compare_v4_version(conn, version_id)
+    is_blind = _truthy(blind)
+    if is_blind:
+        return {
+            "blind": True,
+            "rule_version": v4_version,
+            "active_version": version_meta["active_version"],
+            "message": "盲标模式下已隐藏新旧自动评分对比，避免自动分级锚定人工标注。",
+            "items": [],
+            "total": 0,
+            "page": 1,
+            "pages": 1,
+            "page_size": max(1, min(100, int(page_size or 20))),
+        }
+
+    province = str(settings.get("province") or "湖南")
+    only_ip = bool(settings.get("only_target_province", True))
+    mode_norm = str(data_mode or "").strip().lower()
+    if mode_norm not in ("real", "demo"):
+        mode_norm = ""
+
+    clauses: List[str] = ["l.deleted_at = ''"]
+    params: List[Any] = []
+    if mode_norm:
+        clauses.append("l.data_mode = ?")
+        params.append(mode_norm)
+    if only_ip:
+        prov_sql, prov_params = _province_scope_sql(settings, "l")
+        if mode_norm == "demo":
+            # 显式查看演示数据时不受仅真实省份过滤阻挡
+            pass
+        elif mode_norm == "real":
+            clauses.append(prov_sql)
+            params.extend(prov_params)
+        else:
+            clauses.append(f"(l.data_mode = 'demo' OR {prov_sql})")
+            params.extend(prov_params)
+
+    rows = conn.execute(
+        f"SELECT l.* FROM leads l WHERE {' AND '.join(clauses)} ORDER BY l.score DESC, l.id DESC",
+        params,
+    ).fetchall()
+
+    lead_ids = [int(r["id"]) for r in rows]
+    ev_map: Dict[int, List[Dict[str, Any]]] = {lid: [] for lid in lead_ids}
+    if lead_ids:
+        placeholders = ",".join("?" for _ in lead_ids)
+        ev_rows = conn.execute(
+            "SELECT lead_id, text, author_region, video_title, keyword, comment_published_at, captured_at "
+            f"FROM evidences WHERE lead_id IN ({placeholders}) ORDER BY captured_at DESC, id DESC",
+            lead_ids,
+        ).fetchall()
+        for ev in ev_rows:
+            ev_map[int(ev["lead_id"])].append(dict(ev))
+    ann_map = _annotation_map(conn, lead_ids)
+
+    legacy_grades = {"A": 0, "B": 0, "C": 0}
+    new_grades = {g: 0 for g in V4_GRADES}
+    transition_matrix = {og: {ng: 0 for ng in V4_GRADES} for og in ("A", "B", "C")}
+    upgraded = 0
+    downgraded = 0
+    unchanged = 0
+    capped_count = 0
+    penalized_count = 0
+    video_year_ignored_count = 0
+    legacy_score_sum = 0
+    new_score_sum = 0
+
+    # 若范围内存在人工标注，附带只读口径对照（不修改任何标注）
+    ann_v3_a_valid = 0
+    ann_v3_a_high = 0
+    ann_v4_sa_valid = 0
+    ann_v4_sa_high = 0
+
+    all_compared: List[Dict[str, Any]] = []
+    for row in rows:
+        lid = int(row["id"])
+        ev_list = ev_map.get(lid, [])
+        for ev in ev_list:
+            ev.setdefault("nickname", row["nickname"])
+        old_score = int(row["score"] or 0)
+        old_grade = str(row["grade"] or "C").upper()
+        if old_grade not in legacy_grades:
+            old_grade = "C"
+        old_signals = _parse_json(row["signals_json"], [])
+
+        manual_creator = row["manual_creator"]
+        effective_creator = bool(manual_creator) if manual_creator is not None else bool(row["is_creator"])
+        v4_res = score_lead_v4(
+            ev_list,
+            settings,
+            v4_config=v4_version["config"],
+            is_creator=effective_creator,
+            version_code=v4_version["version_code"],
+        )
+        new_score = int(v4_res["score"])
+        new_g = str(v4_res["grade"])
+        change = classify_grade_change(old_grade, new_g)
+
+        legacy_grades[old_grade] += 1
+        new_grades[new_g] += 1
+        transition_matrix[old_grade][new_g] += 1
+        legacy_score_sum += old_score
+        new_score_sum += new_score
+        if change == "upgraded":
+            upgraded += 1
+        elif change == "downgraded":
+            downgraded += 1
+        else:
+            unchanged += 1
+        if v4_res["caps"]:
+            capped_count += 1
+        if v4_res["penalties"]:
+            penalized_count += 1
+        if any("视频标题" in s for s in v4_res["ignored_signals"]):
+            video_year_ignored_count += 1
+
+        ann = ann_map.get(lid)
+        if ann and ann.get("label") and ann.get("label") != "unknown":
+            is_hi = ann["label"] == "high_intent"
+            if old_grade == "A":
+                ann_v3_a_valid += 1
+                if is_hi:
+                    ann_v3_a_high += 1
+            if new_g in ("S", "A"):
+                ann_v4_sa_valid += 1
+                if is_hi:
+                    ann_v4_sa_high += 1
+
+        latest_text = str(row["summary_text"] or (ev_list[0]["text"] if ev_list else ""))
+        all_compared.append({
+            "id": lid,
+            "nickname": str(row["nickname"] or ""),
+            "data_mode": str(row["data_mode"] or "real"),
+            "ip_location": str(row["ip_location"] or row["region"] or ""),
+            "mentioned_region": str(row["mentioned_region"] or ""),
+            "college_region": str(row["college_region"] or ""),
+            "latest_text": latest_text,
+            "evidence_count": len(ev_list),
+            "annotation": ann,
+            "grade_change": change,
+            "score_delta": new_score - old_score,
+            "legacy": {
+                "score": old_score,
+                "grade": old_grade,
+                "signals": old_signals,
+                "persona": str(row["persona"] or ""),
+                "need_type": str(row["need_type"] or ""),
+                "year_tag": str(row["year_tag"] or ""),
+            },
+            "v4": {
+                "score": new_score,
+                "raw_positive": v4_res["raw_positive"],
+                "total_penalty": v4_res["total_penalty"],
+                "grade": new_g,
+                "dimensions": v4_res["dimensions"],
+                "penalties": v4_res["penalties"],
+                "caps": v4_res["caps"],
+                "matched_intents": v4_res["matched_intents"],
+                "ignored_signals": v4_res["ignored_signals"],
+                "explanation": v4_res["explanation"],
+                "year_tag": v4_res["year_tag"],
+                "persona": v4_res["persona"],
+                "valid_inquiry_count": v4_res["valid_inquiry_count"],
+            },
+        })
+
+    # 按展示筛选条件过滤明细列表（顶部汇总反映整个范围）
+    filtered = all_compared
+    ct = str(change_type or "").strip().lower()
+    if ct in ("upgraded", "downgraded", "unchanged"):
+        filtered = [i for i in filtered if i["grade_change"] == ct]
+    lg = str(legacy_grade or "").strip().upper()
+    if lg in ("A", "B", "C"):
+        filtered = [i for i in filtered if i["legacy"]["grade"] == lg]
+    ng = str(new_grade or "").strip().upper()
+    if ng in V4_GRADES:
+        filtered = [i for i in filtered if i["v4"]["grade"] == ng]
+    q_text = _clean_text(query, 100).lower()
+    if q_text:
+        filtered = [
+            i for i in filtered
+            if q_text in i["nickname"].lower()
+            or q_text in i["latest_text"].lower()
+            or q_text in i["v4"]["explanation"].lower()
+        ]
+
+    # 按新评分倒序、分差绝对值倒序排列
+    filtered.sort(key=lambda i: (-i["v4"]["score"], -abs(i["score_delta"]), -i["id"]))
+    page = max(1, int(page or 1))
+    page_size = max(1, min(100, int(page_size or 20)))
+    filtered_total = len(filtered)
+    pages = max(1, (filtered_total + page_size - 1) // page_size)
+    if page > pages:
+        page = pages
+    start = (page - 1) * page_size
+    page_items = filtered[start : start + page_size]
+
+    total_scope = len(all_compared)
+    mode_label = "演示数据" if mode_norm == "demo" else ("真实数据" if mode_norm == "real" else "全部未删数据")
+    scope_desc = (
+        f"{mode_label}（{'仅' + province + '真实IP' if only_ip and mode_norm != 'demo' else '不限省份'}，只读并行对比，不覆盖旧评分）"
+    )
+
+    return {
+        "blind": False,
+        "rule_version": v4_version,
+        "active_version": version_meta["active_version"],
+        "scope": {
+            "province": province,
+            "only_target_province": only_ip,
+            "data_mode": mode_norm or "all",
+            "description": scope_desc,
+        },
+        "summary": {
+            "total": total_scope,
+            "upgraded": upgraded,
+            "downgraded": downgraded,
+            "unchanged": unchanged,
+            "legacy_grades": legacy_grades,
+            "new_grades": new_grades,
+            "transition_matrix": transition_matrix,
+            "avg_legacy_score": round(legacy_score_sum / total_scope, 1) if total_scope else 0.0,
+            "avg_new_score": round(new_score_sum / total_scope, 1) if total_scope else 0.0,
+            "capped_count": capped_count,
+            "penalized_count": penalized_count,
+            "video_year_ignored_count": video_year_ignored_count,
+            "annotation_alignment": {
+                "v3_a_valid": ann_v3_a_valid,
+                "v3_a_high_intent": ann_v3_a_high,
+                "v3_a_precision": round(ann_v3_a_high / ann_v3_a_valid, 4) if ann_v3_a_valid else None,
+                "v4_sa_valid": ann_v4_sa_valid,
+                "v4_sa_high_intent": ann_v4_sa_high,
+                "v4_sa_precision": round(ann_v4_sa_high / ann_v4_sa_valid, 4) if ann_v4_sa_valid else None,
+            },
+        },
+        "items": page_items,
+        "total": filtered_total,
+        "page": page,
+        "pages": pages,
+        "page_size": page_size,
+    }

@@ -74,6 +74,9 @@
         <button class="nav-item" type="button" data-view="evaluation" title="标注评估">
           <svg aria-hidden="true"><use href="#i-shield"></use></svg><span class="label">标注评估</span>
         </button>
+        <button class="nav-item" type="button" data-view="scoring" title="评分对比">
+          <svg aria-hidden="true"><use href="#i-sparkles"></use></svg><span class="label">评分对比</span>
+        </button>
         <button class="nav-item" type="button" data-view="settings" title="系统设置">
           <svg aria-hidden="true"><use href="#i-settings"></use></svg><span class="label">系统设置</span>
         </button>
@@ -532,6 +535,120 @@
               <button class="btn ghost sm" type="button" id="btnReviewUnannotated">查看全部未标注线索</button>
             </div>
             <div class="eval-callout" id="evalDefinition"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 评分对比（P1-08 100分制重构） ============ -->
+      <section class="view" id="view-scoring">
+        <div class="blind-banner hidden" id="scoringBlindBanner" role="status"><svg aria-hidden="true"><use href="#i-shield"></use></svg><span>盲标模式已开启：已隐藏新旧自动评分并行对比与沙盒试算，避免自动分级影响人工标注判断。</span></div>
+        <div id="scoringWorkspace">
+          <div class="card eval-head">
+            <div class="eval-head-main">
+              <h2>意向评分体系重构 · 新旧并行对比</h2>
+              <p class="eval-muted" id="scoringScopeText">独立 100 分制 7 维评分（S/A/B/C 四级），只读并行对比，不覆盖旧评分、不触碰人工标注。</p>
+            </div>
+            <div class="scoring-head-actions">
+              <span class="soft-pill" id="scoringActiveBadge">当前激活：—</span>
+              <button class="btn ghost sm" type="button" id="btnRollbackLegacy"><svg aria-hidden="true"><use href="#i-refresh"></use></svg>一键回退旧版 v3</button>
+            </div>
+          </div>
+
+          <div class="scoring-top-grid">
+            <div class="card eval-card">
+              <div class="section-head section-pad">
+                <h2>100 分制权重与四级阈值</h2>
+                <span class="scoring-sum-badge" id="scoringWeightSum">总权重 100 / 100</span>
+              </div>
+              <form class="eval-pad" id="scoringConfigForm">
+                <div class="scoring-weights-grid" id="scoringWeightsGrid"></div>
+                <div class="scoring-thresholds-row">
+                  <div class="field"><label for="v4GradeS">S 类阈值（≥）</label><input id="v4GradeS" type="number" min="1" max="100" value="75"></div>
+                  <div class="field"><label for="v4GradeA">A 类阈值（≥）</label><input id="v4GradeA" type="number" min="1" max="100" value="50"></div>
+                  <div class="field"><label for="v4GradeB">B 类阈值（≥）</label><input id="v4GradeB" type="number" min="1" max="100" value="25"></div>
+                  <div class="field"><label>C 类范围</label><input id="v4GradeCPreview" type="text" value="< 25 分" readonly></div>
+                </div>
+                <div class="scoring-meta-row">
+                  <div class="field"><label for="v4VersionName">规则版本名称</label><input id="v4VersionName" type="text" maxlength="80" placeholder="例如：高分择校加权方案"></div>
+                  <div class="field"><label for="v4VersionNote">版本说明（可选）</label><input id="v4VersionNote" type="text" maxlength="200" placeholder="记录本次权重或阈值调整目的"></div>
+                </div>
+                <div class="scoring-form-foot">
+                  <label class="clean-toggle"><input type="checkbox" id="v4ActivateOnSave"><span>保存后设为当前激活规则（不覆盖旧评分）</span></label>
+                  <div class="scoring-form-btns">
+                    <button class="btn ghost sm" type="button" id="btnResetScoringDefaults">恢复默认</button>
+                    <button class="btn primary sm" type="submit" id="btnSaveScoringVersion"><svg aria-hidden="true"><use href="#i-check"></use></svg>保存为新版本</button>
+                  </div>
+                </div>
+              </form>
+            </div>
+
+            <div class="card eval-card">
+              <div class="section-head section-pad">
+                <h2>规则版本管理与一键回退</h2>
+                <span class="eval-muted" id="scoringVersionCount">0 个版本</span>
+              </div>
+              <div class="eval-pad">
+                <div class="scoring-version-list" id="scoringVersionList"></div>
+                <div class="eval-callout">说明：切换或一键回退规则版本仅更新规则配置与对比基线，绝不覆写历史旧评分（v3），也不会修改已有人工标注。</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card eval-card" id="scoringSandboxCard">
+            <div class="section-head section-pad">
+              <h2>文本并行试算沙盒（无写入）</h2>
+              <span class="eval-muted" id="sandboxVersionBadge">试算版本：—</span>
+            </div>
+            <div class="eval-pad">
+              <div class="scoring-sandbox-grid">
+                <div class="field span-2">
+                  <label for="sandboxComments">评论正文（多条咨询可换行输入，验证多次有效咨询与防重复语义加分）</label>
+                  <textarea id="sandboxComments" rows="3" placeholder="例如：我家孩子现在中专二年级，明年2027年想走单招，平时220分报长沙民政护理稳不稳？"></textarea>
+                </div>
+                <div class="field"><label for="sandboxVideoTitle">视频标题（验证年份不直接认定个人届别）</label><input id="sandboxVideoTitle" type="text" placeholder="例如：2027湖南单招公办学校攻略"></div>
+                <div class="field"><label for="sandboxRegion">作者 IP 属地（验证地域独立筛选不加分）</label><input id="sandboxRegion" type="text" placeholder="例如：湖南·长沙 或 广东"></div>
+              </div>
+              <div class="scoring-sandbox-actions">
+                <label class="clean-toggle"><input type="checkbox" id="sandboxIsCreator"><span>模拟创作者/机构号</span></label>
+                <div class="scoring-form-btns">
+                  <button class="btn ghost sm" type="button" id="btnSandboxSample">填入合成示例</button>
+                  <button class="btn primary sm" type="button" id="btnRunSandbox"><svg aria-hidden="true"><use href="#i-sparkles"></use></svg>并行试算</button>
+                </div>
+              </div>
+              <div id="sandboxResult"></div>
+            </div>
+          </div>
+
+          <div class="card eval-card" id="scoringCompareSection">
+            <div class="section-head section-pad">
+              <h2>新旧评分并行对比与等级变化统计</h2>
+              <span class="eval-muted" id="compareRuleBadge">对比版本：—</span>
+            </div>
+            <div class="eval-pad">
+              <div class="scoring-filter-bar">
+                <select class="filter-select" id="compareDataMode" aria-label="对比数据来源">
+                  <option value="">全部未删数据</option><option value="demo">仅演示/合成数据</option><option value="real">仅真实数据</option>
+                </select>
+                <select class="filter-select" id="compareVersionSelect" aria-label="对比规则版本"></select>
+                <select class="filter-select" id="compareChangeType" aria-label="等级变化">
+                  <option value="">全部变化</option><option value="upgraded">升级（新 > 旧）</option><option value="downgraded">降级（新 < 旧）</option><option value="unchanged">等级不变</option>
+                </select>
+                <select class="filter-select" id="compareLegacyGrade" aria-label="旧引擎等级">
+                  <option value="">全部旧等级</option><option value="A">旧 A 类</option><option value="B">旧 B 类</option><option value="C">旧 C 类</option>
+                </select>
+                <select class="filter-select" id="compareNewGrade" aria-label="新引擎等级">
+                  <option value="">全部新等级</option><option value="S">新 S 类</option><option value="A">新 A 类</option><option value="B">新 B 类</option><option value="C">新 C 类</option>
+                </select>
+                <input class="form-input scoring-search-input" id="compareQuery" type="search" placeholder="搜索昵称 / 评论 / 解释…">
+                <button class="btn soft sm" type="button" id="btnRefreshCompare"><svg aria-hidden="true"><use href="#i-refresh"></use></svg>刷新对比</button>
+              </div>
+              <div id="scoringSummary"></div>
+              <div id="scoringCompareList"></div>
+              <div class="table-foot scoring-foot">
+                <div class="table-meta"><span id="compareTotalText">共 0 条对比结果</span></div>
+                <div class="pagination" id="comparePagination"></div>
+              </div>
+            </div>
           </div>
         </div>
       </section>

@@ -7,7 +7,8 @@
   const icon = (name) => `<svg aria-hidden="true"><use href="#i-${name}"></use></svg>`;
 
   const STATUS = { new: { label: "待跟进" }, contacted: { label: "已联系" }, following: { label: "跟进中" }, converted: { label: "已转化" }, invalid: { label: "无效" } };
-  const GRADE = { A: { label: "高意向" }, B: { label: "可培育" }, C: { label: "低意向" } };
+  const GRADE = { S: { label: "极高意向" }, A: { label: "高意向" }, B: { label: "可培育" }, C: { label: "低意向" } };
+  const CHANGE_LABEL = { upgraded: "升级 ↑", downgraded: "降级 ↓", unchanged: "不变" };
   const TASK_STATUS = {
     queued: "排队中",
     running: "采集中",
@@ -31,6 +32,7 @@
     tasks: { eyebrow: "COLLECTION TASKS", title: "采集任务", subtitle: "先用演示模式熟悉流程，登录后切换到真实采集，自动完成搜索、评论读取、去重与评分。" },
     import: { eyebrow: "DATA PIPELINE", title: "数据导入", subtitle: "接入其他工具或自有脚本采集的公开评论，统一去重、合并证据并计算意向分。" },
     evaluation: { eyebrow: "ANNOTATION & EVALUATION", title: "标注评估", subtitle: "独立人工标注与自动评分对照：查看各自动等级的高意向精确率、误判与漏判，支持盲标与分层抽样复核。" },
+    scoring: { eyebrow: "SCORING ENGINE V4", title: "评分对比", subtitle: "100 分制 7 维评分与旧版 v3 只读并行对比：配置权重与 S/A/B/C 阈值、管理规则版本并支持一键回退。" },
     settings: { eyebrow: "SYSTEM SETTINGS", title: "系统设置", subtitle: "调整目标届别、识别阈值与采集参数，管理本地数据和运行环境。" },
   };
   // 六类人工标签（与后端 service.ANNOTATION_LABELS 保持一致，仅用于前端渲染）
@@ -79,6 +81,17 @@
     annotationCommittedSeqByLead: {},
     annotationLatestByLead: {},
     annotationDraftSeqByLead: {},
+    scoring: {
+      versions: [],
+      activeVersion: null,
+      activeV4Version: null,
+      defaultV4Config: null,
+      dimensionMeta: [],
+      compareVersionId: "",
+      compare: null,
+      compareSeq: 0,
+      filters: { data_mode: "", change_type: "", legacy_grade: "", new_grade: "", q: "" },
+    },
   };
 
   // ---------- 基础工具 ----------
@@ -215,6 +228,7 @@
         else await Promise.all([loadOverview(), loadLeads(state.leads.page || 1)]);
       }
       else if (view === "evaluation") await loadEvaluation();
+      else if (view === "scoring") await loadScoringView();
       else if (view === "keywords") await loadKeywords();
       else if (view === "tasks") { await Promise.all([loadKeywords(), loadSystem(), loadTasks()]); renderTaskModeHint(); syncTaskIpFilter(); scheduleTaskPoll(); }
       else if (view === "settings") await Promise.all([loadSystem(), loadSettings()]);
@@ -323,6 +337,9 @@
     if (analytics) analytics.classList.toggle("hidden", on);
     if (banner) banner.classList.toggle("hidden", !on);
     if (evalBanner) evalBanner.classList.toggle("hidden", !on);
+    const scoringBanner = $("#scoringBlindBanner"), scoringWs = $("#scoringWorkspace");
+    if (scoringBanner) scoringBanner.classList.toggle("hidden", !on);
+    if (scoringWs) scoringWs.classList.toggle("hidden", on);
     const misCard = $("#evalMisjudgedCard"); if (misCard) misCard.classList.toggle("hidden", on);
     if (on) {
       const demo = $("#demoBanner"); if (demo) demo.classList.add("hidden");
@@ -532,6 +549,8 @@
     } else if (state.view === "evaluation") {
       if (state.blindMode) { state.evaluation = null; renderEvaluation(); }
       loadEvaluation().catch(() => {});
+    } else if (state.view === "scoring") {
+      if (!state.blindMode) loadScoringView().catch(() => {});
     }
     toast(state.blindMode ? "盲标模式已开启：已隐藏自动评分、分级、画像与误判统计" : "盲标模式已关闭：已恢复完整视图");
   }
@@ -911,11 +930,19 @@
       ? `<button class="btn soft sm" type="button" id="btnRestoreLead">${icon("refresh")}恢复线索</button>`
       : `<button class="btn danger sm" type="button" id="btnDeleteLead">${icon("trash")}移入回收站</button>`;
 
+    const v4Preview = (!blind && lead.v4_preview) ? lead.v4_preview : null;
+    const drawerV4Html = v4Preview ? `<details class="drawer-v4-box">
+      <summary><span>新引擎对照（${esc(v4Preview.version_code || "v4")} · 100分制）</span><span class="compare-scores"><span class="grade-pill grade-${esc(v4Preview.grade)}">${esc(v4Preview.grade)} · ${v4Preview.score}分</span><span class="change-pill change-${esc(v4Preview.grade_change)}">${CHANGE_LABEL[v4Preview.grade_change] || "—"}</span></span></summary>
+      ${renderDimBarsHtml(v4Preview.dimensions || [])}
+      ${renderV4FlagsHtml(v4Preview)}
+      <div class="compare-explain">${esc(v4Preview.explanation || "")}</div>
+    </details>` : "";
+
     $("#drawerContent").innerHTML = `<div class="drawer-head">${avatarHtml(lead.nickname)}<div class="who"><h2>${esc(lead.nickname)}</h2><div class="sub">${modeTag}${creatorTag}${noiseTag}<span>${esc(regionSummary)}</span><span>·</span><span class="mono" title="${esc(lead.platform_user_id || "")}">${esc(lead.platform_user_id ? `ID ${lead.platform_user_id.slice(0, 18)}${lead.platform_user_id.length > 18 ? "…" : ""}` : "无稳定平台 ID")}</span></div></div>${navHtml}<button class="icon-btn" type="button" id="btnCloseDrawer" aria-label="关闭">${icon("x")}</button></div>
       <div class="drawer-body">
         ${blind
           ? `<div class="drawer-section"><div class="blind-banner"><svg aria-hidden="true"><use href="#i-shield"></use></svg><span>盲标模式：已隐藏自动评分、分级、画像、评分依据与跟进话术。请仅依据公开评论原文、联系方式与证据时间线独立判断并标注。</span></div></div>`
-          : `<div class="drawer-section"><div class="score-summary-row"><div class="score-stat"><b>${lead.score}</b><small>意向分</small></div><div class="summary-main"><div class="line"><span class="grade-pill grade-${lead.grade}">${lead.grade} · ${GRADE[lead.grade]?.label || ""}</span><span class="soft-pill" style="background:var(--neutral-soft);color:var(--muted)">${lead.evidences?.length || 0} 条评论证据</span></div><div class="meta-text">${esc(summaryText)}</div></div></div><div class="signal-list">${signalsHtml}</div>${creatorOverrideHtml}</div>
+          : `<div class="drawer-section"><div class="score-summary-row"><div class="score-stat"><b>${lead.score}</b><small>意向分</small></div><div class="summary-main"><div class="line"><span class="grade-pill grade-${lead.grade}">${lead.grade} · ${GRADE[lead.grade]?.label || ""}</span><span class="soft-pill" style="background:var(--neutral-soft);color:var(--muted)">${lead.evidences?.length || 0} 条评论证据</span></div><div class="meta-text">${esc(summaryText)}</div></div></div><div class="signal-list">${signalsHtml}</div>${drawerV4Html}${creatorOverrideHtml}</div>
         ${classifyCard}
         <div class="drawer-section"><div class="card-head-row"><h3>跟进话术</h3><span class="muted" style="font-size:11.5px">结合考生画像自动生成</span></div><div class="script-list">${scriptsHtml}</div></div>`}
         ${annotationSectionHtml(lead.annotation || null)}
@@ -1162,7 +1189,11 @@
     try {
       state.manualContactOpen = false;
       const blind = state.blindMode;
-      const data = await api(`/api/leads/${leadId}${blind ? "?blind=1" : ""}`);
+      const params = new URLSearchParams();
+      if (blind) params.set("blind", "1");
+      else if (state.scoring.compareVersionId) params.set("version_id", state.scoring.compareVersionId);
+      const qs = params.toString();
+      const data = await api(`/api/leads/${leadId}${qs ? `?${qs}` : ""}`);
       // 丢弃过期响应：已关闭抽屉、已打开另一条线索、或盲标模式已切换
       if (seq !== state.openLeadSeq || blind !== state.blindMode) return;
       const key = annotationLeadKey(leadId);
@@ -1252,6 +1283,386 @@
       toast(`已从回收站恢复 ${data.affected} 条线索`);
       await Promise.all([loadOverview(), loadLeads(state.leads.page)]);
     } catch (error) { showError(error); }
+  }
+
+  // ---------- P1-08 评分重构 · 新旧并行对比与规则版本管理 ----------
+  function renderDimBarsHtml(dimensions) {
+    if (!dimensions || !dimensions.length) return "";
+    return `<div class="dim-bars">${dimensions.map((d) => {
+      const pct = d.weight ? Math.min(100, Math.round((Number(d.points || 0) / Number(d.weight)) * 100)) : 0;
+      const matched = (d.matched || []).length ? `<div class="dim-bar-matched">${esc(d.matched.join(" · "))}</div>` : "";
+      return `<div class="dim-bar-row"><div class="dim-bar-top"><span>${esc(d.label)}</span><b>${Number(d.points || 0)} / ${Number(d.weight || 0)}</b></div><div class="dim-bar-track"><span class="dim-bar-fill" style="width:${pct}%"></span></div>${matched}</div>`;
+    }).join("")}</div>`;
+  }
+  function renderV4FlagsHtml(v4) {
+    const chips = [];
+    (v4.penalties || []).forEach((p) => chips.push(`<span class="reason neg">${esc(p.label)} ${p.points}</span>`));
+    (v4.caps || []).forEach((c) => chips.push(`<span class="reason neg">上限：${esc(c.label)}（≤${c.max_score}分）</span>`));
+    (v4.ignored_signals || []).forEach((s) => chips.push(`<span class="reason">${esc(s)}</span>`));
+    return chips.length ? `<div class="compare-flags">${chips.join("")}</div>` : "";
+  }
+  function isStrictIntText(raw) {
+    return /^\d+$/.test(String(raw ?? "").trim());
+  }
+  function getSelectedV4Version() {
+    const versions = state.scoring.versions || [];
+    const targetId = String(state.scoring.compareVersionId || "");
+    return versions.find((v) => v.engine === "v4" && String(v.id) === targetId)
+      || state.scoring.activeV4Version
+      || versions.find((v) => v.engine === "v4")
+      || null;
+  }
+  function syncSandboxVersionBadge() {
+    const badge = $("#sandboxVersionBadge");
+    if (!badge) return;
+    const ver = getSelectedV4Version();
+    if (!ver) { badge.textContent = "试算版本：—"; return; }
+    const parsed = parseScoringFormConfigStrict();
+    const isModified = parsed.ok && JSON.stringify(parsed.config) !== JSON.stringify(ver.config);
+    badge.textContent = `试算版本：${ver.version_code}（${ver.name}）${isModified ? " · 含未保存试调" : ""}`;
+  }
+  function fillScoringConfigForm(config) {
+    const cfg = config || state.scoring.defaultV4Config;
+    if (!cfg) return;
+    const meta = state.scoring.dimensionMeta || [];
+    const holder = $("#scoringWeightsGrid");
+    if (holder) {
+      holder.innerHTML = meta.map((dim) => {
+        const val = cfg.weights?.[dim.key] ?? dim.default_weight;
+        return `<div class="field"><label for="v4w_${dim.key}"><span>${esc(dim.label)}</span><small>默认 ${dim.default_weight}</small></label><input id="v4w_${dim.key}" data-v4-weight="${dim.key}" type="number" step="1" min="0" max="100" value="${val}" title="${esc(dim.desc)}"></div>`;
+      }).join("");
+      $$("[data-v4-weight]", holder).forEach((input) => input.addEventListener("input", updateScoringWeightSum));
+    }
+    const th = cfg.thresholds || { grade_s: 75, grade_a: 50, grade_b: 25 };
+    if ($("#v4GradeS")) $("#v4GradeS").value = th.grade_s;
+    if ($("#v4GradeA")) $("#v4GradeA").value = th.grade_a;
+    if ($("#v4GradeB")) $("#v4GradeB").value = th.grade_b;
+    updateScoringWeightSum();
+  }
+  function parseScoringFormConfigStrict() {
+    const weights = {};
+    const weightInputs = $$("[data-v4-weight]");
+    for (const input of weightInputs) {
+      const raw = String(input.value ?? "").trim();
+      if (!isStrictIntText(raw)) {
+        return { ok: false, error: `权重「${input.dataset.v4Weight}」必须是整数，不允许小数` };
+      }
+      weights[input.dataset.v4Weight] = Number(raw);
+    }
+    const thDefs = [
+      ["grade_s", "#v4GradeS", "S 类阈值"],
+      ["grade_a", "#v4GradeA", "A 类阈值"],
+      ["grade_b", "#v4GradeB", "B 类阈值"],
+    ];
+    const thresholds = {};
+    for (const [key, sel, label] of thDefs) {
+      const raw = String($(sel)?.value ?? "").trim();
+      if (!isStrictIntText(raw)) {
+        return { ok: false, error: `${label}必须是整数，不允许小数` };
+      }
+      thresholds[key] = Number(raw);
+    }
+    return { ok: true, config: { weights, thresholds } };
+  }
+  function updateScoringWeightSum() {
+    const parsed = parseScoringFormConfigStrict();
+    const badge = $("#scoringWeightSum");
+    if (!parsed.ok) {
+      if (badge) {
+        badge.textContent = "仅支持整数";
+        badge.classList.add("invalid");
+      }
+      syncSandboxVersionBadge();
+      return;
+    }
+    const { weights, thresholds } = parsed.config;
+    const sum = Object.values(weights).reduce((acc, n) => acc + n, 0);
+    if (badge) {
+      badge.textContent = `总权重 ${sum} / 100`;
+      badge.classList.toggle("invalid", sum !== 100);
+    }
+    const cPrev = $("#v4GradeCPreview");
+    if (cPrev) cPrev.value = `< ${thresholds.grade_b} 分`;
+    syncSandboxVersionBadge();
+  }
+  async function selectScoringCompareVersion(versionId, { reloadCompare = true } = {}) {
+    const ver = (state.scoring.versions || []).find((v) => v.engine === "v4" && String(v.id) === String(versionId));
+    if (!ver) return;
+    state.scoring.compareVersionId = String(ver.id);
+    fillScoringConfigForm(ver.config);
+    renderScoringVersions();
+    syncSandboxVersionBadge();
+    if (reloadCompare) await loadScoringCompare(1);
+    if (!state.blindMode && state.currentLead && $("#leadDrawer").classList.contains("open")) {
+      openLead(state.currentLead.id);
+    }
+  }
+  function renderScoringVersions() {
+    const versions = state.scoring.versions || [];
+    const active = state.scoring.activeVersion;
+    const activeBadge = $("#scoringActiveBadge");
+    if (activeBadge) {
+      activeBadge.textContent = active ? `当前激活：${active.version_code}（${active.engine.toUpperCase()}）` : "当前激活：—";
+    }
+    const cnt = $("#scoringVersionCount");
+    if (cnt) cnt.textContent = `${versions.length} 个版本`;
+
+    const sel = $("#compareVersionSelect");
+    if (sel) {
+      const v4List = versions.filter((v) => v.engine === "v4");
+      const currentId = String(state.scoring.compareVersionId || state.scoring.activeV4Version?.id || "");
+      sel.innerHTML = v4List.map((v) => `<option value="${v.id}" ${String(v.id) === currentId ? "selected" : ""}>${esc(v.version_code)} · ${esc(v.name)}</option>`).join("");
+    }
+
+    const holder = $("#scoringVersionList");
+    if (!holder) return;
+    holder.innerHTML = versions.map((v) => {
+      const th = v.engine === "v4"
+        ? `阈值 S≥${v.config?.thresholds?.grade_s ?? 75} / A≥${v.config?.thresholds?.grade_a ?? 50} / B≥${v.config?.thresholds?.grade_b ?? 25}`
+        : `旧版阈值 A≥${v.config?.grade_a ?? 32} / B≥${v.config?.grade_b ?? 16}`;
+      const compareBtn = v.engine === "v4"
+        ? `<button class="btn soft xs" type="button" data-compare-version="${v.id}">用于对比</button>`
+        : "";
+      const rollbackBtn = v.is_active
+        ? `<span class="mini-tag manual">当前激活</span>`
+        : `<button class="btn ghost xs" type="button" data-rollback-version="${v.id}">${v.engine === "v3" ? "回退旧版" : "切换/回退"}</button>`;
+      return `<div class="scoring-version-item ${v.is_active ? "active" : ""}">
+        <div class="scoring-version-main">
+          <div class="scoring-version-title">
+            <span class="mono">${esc(v.version_code)}</span>
+            <span>${esc(v.name)}</span>
+            <span class="mini-tag">${esc(v.engine.toUpperCase())}</span>
+            ${v.is_builtin ? `<span class="mini-tag">内置</span>` : ""}
+          </div>
+          <div class="scoring-version-meta">${esc(th)}${v.note ? ` · ${esc(v.note)}` : ""}</div>
+        </div>
+        <div class="scoring-version-actions">${compareBtn}${rollbackBtn}</div>
+      </div>`;
+    }).join("") || `<div class="eval-muted">暂无规则版本</div>`;
+  }
+  async function loadScoringVersions() {
+    const data = await api("/api/scoring/versions");
+    state.scoring.versions = data.versions || [];
+    state.scoring.activeVersion = data.active_version || null;
+    state.scoring.activeV4Version = data.active_v4_version || null;
+    state.scoring.defaultV4Config = data.default_v4_config || null;
+    state.scoring.dimensionMeta = data.dimension_meta || [];
+    const selected = getSelectedV4Version();
+    if (selected) state.scoring.compareVersionId = String(selected.id);
+    fillScoringConfigForm(selected?.config || state.scoring.defaultV4Config);
+    renderScoringVersions();
+    syncSandboxVersionBadge();
+  }
+  async function loadScoringCompare(page = 1) {
+    if (state.blindMode) { applyBlindMask(); return; }
+    const seq = ++state.scoring.compareSeq;
+    const f = state.scoring.filters;
+    const params = new URLSearchParams({ page: String(Math.max(1, Number(page) || 1)), page_size: "15" });
+    if (state.scoring.compareVersionId) params.set("version_id", state.scoring.compareVersionId);
+    if (f.data_mode) params.set("data_mode", f.data_mode);
+    if (f.change_type) params.set("change_type", f.change_type);
+    if (f.legacy_grade) params.set("legacy_grade", f.legacy_grade);
+    if (f.new_grade) params.set("new_grade", f.new_grade);
+    if (f.q) params.set("q", f.q);
+    try {
+      const data = await api(`/api/scoring/compare?${params.toString()}`);
+      if (seq !== state.scoring.compareSeq || state.blindMode) return;
+      state.scoring.compare = data;
+      renderScoringCompare();
+    } catch (error) { if (seq === state.scoring.compareSeq) showError(error); }
+  }
+  async function loadScoringView() {
+    applyBlindMask();
+    if (state.blindMode) return;
+    await loadScoringVersions();
+    await loadScoringCompare(1);
+  }
+  function renderScoringCompare() {
+    const data = state.scoring.compare;
+    if (!data || data.blind) return;
+    const s = data.summary || {};
+    const rv = data.rule_version || {};
+    if ($("#scoringScopeText")) $("#scoringScopeText").textContent = `对比范围：${data.scope?.description || "—"}`;
+    if ($("#compareRuleBadge")) $("#compareRuleBadge").textContent = `对比版本：${rv.version_code || "—"}（${rv.name || ""}）`;
+
+    const lg = s.legacy_grades || {};
+    const ng = s.new_grades || {};
+    const mx = s.transition_matrix || {};
+    const align = s.annotation_alignment || {};
+    const alignHtml = (align.v3_a_valid || align.v4_sa_valid)
+      ? `<div class="eval-callout">人工标注对照（只读）：旧版 A 类精确率 <b>${fmtPct(align.v3_a_precision)}</b>（${align.v3_a_high_intent}/${align.v3_a_valid}） · 新版 S+A 类精确率 <b>${fmtPct(align.v4_sa_precision)}</b>（${align.v4_sa_high_intent}/${align.v4_sa_valid}）</div>`
+      : "";
+
+    const matrixRows = ["A", "B", "C"].map((oldG) => {
+      const cells = ["S", "A", "B", "C"].map((newG) => {
+        const val = Number(mx[oldG]?.[newG] || 0);
+        return `<td class="${val > 0 ? "matrix-cell-nonzero" : ""}">${val}</td>`;
+      }).join("");
+      return `<tr><th>旧 ${oldG} 类（${lg[oldG] || 0}）</th>${cells}</tr>`;
+    }).join("");
+
+    $("#scoringSummary").innerHTML = `
+      <div class="eval-progress-grid">
+        <div class="eval-stat"><small>对比线索总数</small><b>${s.total || 0}</b></div>
+        <div class="eval-stat"><small>等级升级</small><b>${s.upgraded || 0}</b></div>
+        <div class="eval-stat"><small>等级降级</small><b>${s.downgraded || 0}</b></div>
+        <div class="eval-stat"><small>等级不变</small><b>${s.unchanged || 0}</b></div>
+        <div class="eval-stat"><small>平均分对比</small><b>${s.avg_legacy_score ?? 0} → ${s.avg_new_score ?? 0}</b></div>
+        <div class="eval-stat"><small>触发拦截 / 负向</small><b>${s.capped_count || 0} / ${s.penalized_count || 0}</b></div>
+      </div>
+      <div class="scoring-summary-grid">
+        <div class="eval-mis-card">
+          <div class="eval-mis-title">等级分布对照 <span class="eval-muted">旧 3 级 vs 新 4 级（S/A/B/C）</span></div>
+          <div class="eval-chips">
+            <span class="eval-chip">旧 A <b>${lg.A || 0}</b></span>
+            <span class="eval-chip">旧 B <b>${lg.B || 0}</b></span>
+            <span class="eval-chip">旧 C <b>${lg.C || 0}</b></span>
+          </div>
+          <div class="eval-chips">
+            <span class="eval-chip"><span class="grade-pill grade-S">S</span> <b>${ng.S || 0}</b></span>
+            <span class="eval-chip"><span class="grade-pill grade-A">A</span> <b>${ng.A || 0}</b></span>
+            <span class="eval-chip"><span class="grade-pill grade-B">B</span> <b>${ng.B || 0}</b></span>
+            <span class="eval-chip"><span class="grade-pill grade-C">C</span> <b>${ng.C || 0}</b></span>
+          </div>
+          <div class="eval-muted">视频标题年份未计入个人届别：<b>${s.video_year_ignored_count || 0}</b> 条 · 地域仅筛选不参与意向加分。</div>
+        </div>
+        <div class="matrix-wrap">
+          <table class="matrix-table" aria-label="新旧等级转移矩阵">
+            <thead><tr><th>旧 \\ 新</th><th>新 S</th><th>新 A</th><th>新 B</th><th>新 C</th></tr></thead>
+            <tbody>${matrixRows}</tbody>
+          </table>
+        </div>
+      </div>${alignHtml}`;
+
+    const items = data.items || [];
+    $("#compareTotalText").textContent = `筛选匹配 ${data.total || 0} 条 · 第 ${data.page || 1} / ${data.pages || 1} 页`;
+    if (!items.length) {
+      $("#scoringCompareList").innerHTML = `<div class="empty-compact">当前筛选条件下暂无对比线索。</div>`;
+      $("#comparePagination").innerHTML = "";
+      return;
+    }
+    $("#scoringCompareList").innerHTML = `<div class="compare-list">${items.map((item) => {
+      const v3 = item.legacy || {}, v4 = item.v4 || {};
+      const deltaStr = item.score_delta > 0 ? `+${item.score_delta}` : `${item.score_delta}`;
+      return `<div class="compare-item" data-compare-lead="${item.id}">
+        <div class="compare-item-head">
+          <div class="compare-user">
+            <strong>${esc(item.nickname)}</strong>
+            ${item.data_mode === "demo" ? `<span class="mini-tag demo">演示</span>` : `<span class="mini-tag">真实</span>`}
+            <span class="mini-tag">IP ${esc(item.ip_location || "未知")}（仅筛选）</span>
+            ${annotationTagHtml(item.annotation)}
+          </div>
+          <div class="compare-scores">
+            <span class="eval-muted">旧</span><span class="grade-pill grade-${esc(v3.grade)}">${esc(v3.grade)} · ${v3.score}</span>
+            <span class="eval-muted">→ 新</span><span class="grade-pill grade-${esc(v4.grade)}">${esc(v4.grade)} · ${v4.score}</span>
+            <span class="change-pill change-${esc(item.grade_change)}">${CHANGE_LABEL[item.grade_change] || "—"} (${deltaStr})</span>
+            <button class="btn soft xs" type="button" data-open-lead="${item.id}">详情</button>
+          </div>
+        </div>
+        <div class="compare-text">${esc(item.latest_text || "暂无评论正文")}</div>
+        ${renderDimBarsHtml(v4.dimensions || [])}
+        ${renderV4FlagsHtml(v4)}
+        <div class="compare-explain">${esc(v4.explanation || "")}</div>
+      </div>`;
+    }).join("")}</div>`;
+
+    const p = data.page || 1, pages = data.pages || 1;
+    const nums = paginationNumbers(p, pages);
+    $("#comparePagination").innerHTML = `<button class="page-btn" data-compare-page="${p - 1}" ${p <= 1 ? "disabled" : ""}>上一页</button>${nums.map((n) => n === "…" ? `<span style="padding:0 4px;color:var(--muted-2)">…</span>` : `<button class="page-btn ${n === p ? "active" : ""}" data-compare-page="${n}">${n}</button>`).join("")}<button class="page-btn" data-compare-page="${p + 1}" ${p >= pages ? "disabled" : ""}>下一页</button>`;
+  }
+  async function saveScoringVersion(event) {
+    event.preventDefault();
+    const parsed = parseScoringFormConfigStrict();
+    if (!parsed.ok) { toast(parsed.error, "error"); return; }
+    const { weights, thresholds } = parsed.config;
+    const name = ($("#v4VersionName")?.value || "").trim();
+    const note = ($("#v4VersionNote")?.value || "").trim();
+    const activate = Boolean($("#v4ActivateOnSave")?.checked);
+    const btn = $("#btnSaveScoringVersion");
+    if (btn) btn.disabled = true;
+    try {
+      const data = await api("/api/scoring/versions", {
+        method: "POST",
+        body: { name, note, weights, thresholds, activate },
+      });
+      state.scoring.versions = data.versions || [];
+      state.scoring.activeVersion = data.active_version || null;
+      state.scoring.activeV4Version = data.active_v4_version || null;
+      if ($("#v4VersionName")) $("#v4VersionName").value = "";
+      if ($("#v4VersionNote")) $("#v4VersionNote").value = "";
+      if (data.version?.id) await selectScoringCompareVersion(data.version.id, { reloadCompare: true });
+      else { renderScoringVersions(); await loadScoringCompare(1); }
+      toast(`已保存规则版本 ${data.version.version_code}（未覆盖旧评分）`);
+    } catch (error) { showError(error); } finally { if (btn) btn.disabled = false; }
+  }
+  async function rollbackScoringVersion(targetIdOrLegacy, confirmLabel) {
+    confirmDialog({
+      title: `一键回退/切换至「${esc(confirmLabel)}」？`,
+      message: "将把当前激活规则切换为所选版本，保留全部历史版本，不覆盖历史旧评分（v3），也不修改人工标注。",
+      confirmText: "确认切换",
+      onConfirm: async () => {
+        const url = targetIdOrLegacy === "legacy"
+          ? "/api/scoring/rollback-legacy"
+          : `/api/scoring/versions/${Number(targetIdOrLegacy)}/rollback`;
+        const data = await api(url, { method: "POST", body: {} });
+        state.scoring.versions = data.versions || [];
+        state.scoring.activeVersion = data.active_version || null;
+        state.scoring.activeV4Version = data.active_v4_version || null;
+        const targetV4Id = data.version?.engine === "v4"
+          ? data.version.id
+          : (state.scoring.activeV4Version?.id || state.scoring.compareVersionId);
+        if (targetV4Id) await selectScoringCompareVersion(targetV4Id, { reloadCompare: true });
+        else { renderScoringVersions(); await loadScoringCompare(1); }
+        toast(`已回退/切换至规则版本 ${data.version.version_code}`);
+      },
+    });
+  }
+  async function runSandbox() {
+    const raw = ($("#sandboxComments")?.value || "").trim();
+    const comments = raw.split(/\n+/).map((line) => line.trim()).filter(Boolean);
+    if (!comments.length) { toast("请先输入至少一条试算评论", "warn"); return; }
+    const parsed = parseScoringFormConfigStrict();
+    if (!parsed.ok) { toast(parsed.error, "error"); return; }
+    const selectedVer = getSelectedV4Version();
+    const configOverride = selectedVer && JSON.stringify(parsed.config) === JSON.stringify(selectedVer.config)
+      ? null
+      : parsed.config;
+    const btn = $("#btnRunSandbox");
+    if (btn) btn.disabled = true;
+    try {
+      const data = await api("/api/scoring/evaluate-text", {
+        method: "POST",
+        body: {
+          comments,
+          video_title: ($("#sandboxVideoTitle")?.value || "").trim(),
+          author_region: ($("#sandboxRegion")?.value || "").trim(),
+          is_creator: Boolean($("#sandboxIsCreator")?.checked),
+          version_id: selectedVer ? selectedVer.id : (state.scoring.compareVersionId || null),
+          v4_config: configOverride,
+        },
+      });
+      const v3 = data.legacy, v4 = data.v4;
+      const deltaStr = data.score_delta > 0 ? `+${data.score_delta}` : `${data.score_delta}`;
+      const v3Signals = (v3.signals || []).map((s) => `<span class="reason ${s.kind === "negative" ? "neg" : ""}">${esc(s.label)} ${s.points > 0 ? "+" : ""}${s.points}</span>`).join("") || `<span class="eval-muted">无命中信号</span>`;
+      $("#sandboxResult").innerHTML = `<div class="sandbox-compare-grid">
+        <div class="sandbox-panel">
+          <div class="sandbox-panel-head"><strong>旧版引擎（v3 基线）</strong><span class="grade-pill grade-${esc(v3.grade)}">${esc(v3.grade)} · ${GRADE[v3.grade]?.label || ""}</span></div>
+          <div class="sandbox-score-big">${v3.score} <small class="eval-muted">分</small></div>
+          <div class="eval-muted" style="margin:6px 0">画像：${esc(v3.persona)} · ${esc(v3.need_type)} · ${esc(v3.year_tag)}</div>
+          <div class="compare-flags">${v3Signals}</div>
+        </div>
+        <div class="sandbox-panel">
+          <div class="sandbox-panel-head">
+            <strong>新版引擎（${esc(v4.version_code || "v4")} · 100分制）</strong>
+            <span class="compare-scores"><span class="grade-pill grade-${esc(v4.grade)}">${esc(v4.grade)} · ${GRADE[v4.grade]?.label || ""}</span><span class="change-pill change-${esc(data.grade_change)}">${CHANGE_LABEL[data.grade_change] || "—"} (${deltaStr})</span></span>
+          </div>
+          <div class="sandbox-score-big">${v4.score} <small class="eval-muted">/ 100 分（正向 ${v4.raw_positive} / 负向 ${v4.total_penalty}）</small></div>
+          ${renderDimBarsHtml(v4.dimensions || [])}
+          ${renderV4FlagsHtml(v4)}
+          <div class="compare-explain">${esc(v4.explanation || "")}</div>
+        </div>
+      </div>`;
+    } catch (error) { showError(error); } finally { if (btn) btn.disabled = false; }
   }
 
   // ---------- 关键词库 ----------
@@ -1888,6 +2299,73 @@
     ["#sampleGrade", "#sampleLimit", "#sampleOnlyUnannotated"].forEach((sel) => {
       const node = $(sel); if (node) node.addEventListener("change", () => { state.sample = null; renderSample(); });
     });
+
+    // P1-08 评分重构：权重配置、版本管理与一键回退、并行对比与文本沙盒
+    if ($("#scoringConfigForm")) $("#scoringConfigForm").addEventListener("submit", saveScoringVersion);
+    ["#v4GradeS", "#v4GradeA", "#v4GradeB"].forEach((sel) => {
+      const node = $(sel); if (node) node.addEventListener("input", updateScoringWeightSum);
+    });
+    if ($("#btnResetScoringDefaults")) {
+      $("#btnResetScoringDefaults").addEventListener("click", () => {
+        fillScoringConfigForm(state.scoring.defaultV4Config);
+        toast("已恢复默认 100 分制权重与 S/A/B/C 阈值");
+      });
+    }
+    if ($("#btnRollbackLegacy")) {
+      $("#btnRollbackLegacy").addEventListener("click", () => rollbackScoringVersion("legacy", "旧版评分引擎（v3 基线）"));
+    }
+    if ($("#scoringVersionList")) {
+      $("#scoringVersionList").addEventListener("click", (event) => {
+        const cmpBtn = event.target.closest("[data-compare-version]");
+        if (cmpBtn) {
+          selectScoringCompareVersion(cmpBtn.dataset.compareVersion, { reloadCompare: true }).catch(showError);
+          return;
+        }
+        const rbBtn = event.target.closest("[data-rollback-version]");
+        if (rbBtn) {
+          const vid = Number(rbBtn.dataset.rollbackVersion);
+          const ver = state.scoring.versions.find((v) => v.id === vid);
+          rollbackScoringVersion(vid, ver ? `${ver.version_code} · ${ver.name}` : `#${vid}`);
+        }
+      });
+    }
+    if ($("#btnSandboxSample")) {
+      $("#btnSandboxSample").addEventListener("click", () => {
+        $("#sandboxComments").value = "我家孩子现在中专二年级，明年2027年想走单招，平时文化分220左右，想报长沙民政的护理专业，请问稳不稳？\n顺便问下中专生跨专业报口腔可以吗，什么时候开始报名？";
+        $("#sandboxVideoTitle").value = "2027湖南单招公办学校攻略";
+        $("#sandboxRegion").value = "湖南·长沙";
+        $("#sandboxIsCreator").checked = false;
+      });
+    }
+    if ($("#btnRunSandbox")) $("#btnRunSandbox").addEventListener("click", runSandbox);
+    [["compareDataMode", "data_mode"], ["compareChangeType", "change_type"], ["compareLegacyGrade", "legacy_grade"], ["compareNewGrade", "new_grade"]].forEach(([id, key]) => {
+      const node = $(`#${id}`);
+      if (node) node.addEventListener("change", (event) => { state.scoring.filters[key] = event.target.value; loadScoringCompare(1).catch(showError); });
+    });
+    if ($("#compareVersionSelect")) {
+      $("#compareVersionSelect").addEventListener("change", (event) => {
+        selectScoringCompareVersion(event.target.value, { reloadCompare: true }).catch(showError);
+      });
+    }
+    if ($("#compareQuery")) {
+      $("#compareQuery").addEventListener("input", () => {
+        if (state.filterDebounce) window.clearTimeout(state.filterDebounce);
+        state.filterDebounce = window.setTimeout(() => { state.scoring.filters.q = $("#compareQuery").value.trim(); loadScoringCompare(1).catch(showError); }, 300);
+      });
+    }
+    if ($("#btnRefreshCompare")) $("#btnRefreshCompare").addEventListener("click", () => loadScoringCompare(1).catch(showError));
+    if ($("#comparePagination")) {
+      $("#comparePagination").addEventListener("click", (event) => {
+        const btn = event.target.closest("[data-compare-page]");
+        if (btn && !btn.disabled) loadScoringCompare(Number(btn.dataset.comparePage)).catch(showError);
+      });
+    }
+    if ($("#scoringCompareList")) {
+      $("#scoringCompareList").addEventListener("click", (event) => {
+        const btn = event.target.closest("[data-open-lead]");
+        if (btn) openLead(Number(btn.dataset.openLead));
+      });
+    }
 
     document.addEventListener("click", async (event) => {
       const copyBtn = event.target.closest(".copy-cmd, [data-copy-text]");
