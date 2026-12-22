@@ -185,6 +185,18 @@ CREATE TABLE IF NOT EXISTS evidences (
     raw_json TEXT NOT NULL DEFAULT '{}'
 );
 
+-- 人工标注：独立于自动评分，重新评分/重复采集不得覆盖。
+-- 每条线索至多一条人工标注；线索被彻底删除时级联清理，软删保留。
+CREATE TABLE IF NOT EXISTS lead_annotations (
+    lead_id INTEGER PRIMARY KEY REFERENCES leads(id) ON DELETE CASCADE,
+    label TEXT NOT NULL CHECK(label IN ('high_intent','normal_consult','invalid','peer_org','non_target','unknown')),
+    note TEXT NOT NULL DEFAULT '',
+    annotator TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE INDEX IF NOT EXISTS idx_leads_score ON leads(score DESC);
 CREATE INDEX IF NOT EXISTS idx_leads_grade ON leads(grade);
 CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status);
@@ -196,6 +208,7 @@ CREATE INDEX IF NOT EXISTS idx_evidences_video ON evidences(video_id);
 CREATE INDEX IF NOT EXISTS idx_evidences_lead_time ON evidences(lead_id, captured_at DESC);
 CREATE INDEX IF NOT EXISTS idx_follow_logs_lead ON follow_logs(lead_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_lead_annotations_label ON lead_annotations(label);
 """
 
 

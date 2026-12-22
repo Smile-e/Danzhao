@@ -71,6 +71,9 @@
         <button class="nav-item" type="button" data-view="import" title="数据导入">
           <svg aria-hidden="true"><use href="#i-upload"></use></svg><span class="label">数据导入</span>
         </button>
+        <button class="nav-item" type="button" data-view="evaluation" title="标注评估">
+          <svg aria-hidden="true"><use href="#i-shield"></use></svg><span class="label">标注评估</span>
+        </button>
         <button class="nav-item" type="button" data-view="settings" title="系统设置">
           <svg aria-hidden="true"><use href="#i-settings"></use></svg><span class="label">系统设置</span>
         </button>
@@ -111,6 +114,7 @@
 
       <!-- ============ 线索池 ============ -->
       <section class="view active" id="view-leads">
+        <div class="blind-banner hidden" id="blindBanner" role="status"><svg aria-hidden="true"><use href="#i-shield"></use></svg><span>盲标模式已开启：自动评分、分级、画像、排序与误判统计均已隐藏，列表按最近采集时间排列，仅显示人工标注进度。</span></div>
         <div class="metric-strip" id="kpiGrid" role="region" aria-label="核心指标">
           <button class="metric-cell" type="button" data-kpi-action="all" title="点击查看全部线索">
             <span class="metric-label">线索总数</span>
@@ -199,6 +203,10 @@
               <button class="quick-tab" type="button" data-quick="trash">回收站 <span class="q-badge" id="quickTrashCount">0</span></button>
             </div>
             <div class="quick-right">
+              <label class="clean-toggle blind-toggle" title="盲标模式：隐藏自动评分、分级、画像与误判统计，仅显示人工标注进度">
+                <input type="checkbox" id="toggleBlindMode">
+                <span>盲标模式</span>
+              </label>
               <label class="clean-toggle" title="过滤纯数字/表情水评和疑似机构/创作者账号">
                 <input type="checkbox" id="toggleCleanMode">
                 <span>隐藏水评与机构号</span>
@@ -208,6 +216,7 @@
                 <option value="last_seen">最近活跃</option>
                 <option value="created_at">首次发现</option>
                 <option value="next_follow">回访时间</option>
+                <option value="last_collected">按最近采集时间</option>
               </select>
               <select class="filter-select compact" id="filterPageSize" aria-label="每页条数">
                 <option value="10">10 条/页</option>
@@ -258,6 +267,13 @@
             <select class="filter-select" id="filterContact" aria-label="联系方式">
               <option value="">联系方式</option><option value="1">留有联系方式</option><option value="0">暂无联系方式</option>
             </select>
+            <select class="filter-select" id="filterAnnotation" aria-label="人工标注状态">
+              <option value="">全部标注状态</option><option value="unannotated">未标注</option><option value="annotated">已标注</option>
+            </select>
+            <select class="filter-select" id="filterAnnotationLabel" aria-label="人工标签">
+              <option value="">全部人工标签</option>
+              <option value="high_intent">高意向</option><option value="normal_consult">普通咨询</option><option value="invalid">无效线索</option><option value="peer_org">同行机构</option><option value="non_target">非目标学生</option><option value="unknown">无法判断</option>
+            </select>
             <button class="filter-reset" type="button" id="filterReset">重置</button>
             <div class="export-group">
               <button class="btn ghost sm" type="button" id="btnExportFiltered" title="按当前筛选条件导出 CSV"><svg aria-hidden="true"><use href="#i-download"></use></svg>CSV</button>
@@ -282,6 +298,7 @@
                     <th><input type="checkbox" id="checkAllLeads" aria-label="全选当前页"></th>
                     <th>线索用户</th>
                     <th>意向评分</th>
+                    <th>人工标注</th>
                     <th>分类画像</th>
                     <th>代表评论与来源</th>
                     <th>联系方式</th>
@@ -467,6 +484,58 @@
         </div>
       </section>
 
+      <!-- ============ 标注评估 ============ -->
+      <section class="view" id="view-evaluation">
+        <div class="card eval-head">
+          <div class="eval-head-main">
+            <h2>人工标注与评分准确率评估</h2>
+            <p class="eval-muted" id="evalScopeText">正在读取评估范围…</p>
+          </div>
+          <label class="clean-toggle blind-toggle" title="盲标模式：隐藏自动评分、分级、画像与误判统计，仅显示人工标注进度">
+            <input type="checkbox" id="toggleBlindModeEval">
+            <span>盲标模式</span>
+          </label>
+        </div>
+        <div class="blind-banner hidden" id="evalBlindBanner" role="status"><svg aria-hidden="true"><use href="#i-shield"></use></svg><span>盲标模式已开启：自动评分、分级、画像、误判统计与分层样本的等级均已隐藏，仅显示人工标注进度。关闭后可恢复完整评估。</span></div>
+        <div class="card eval-progress" id="evalProgress"></div>
+        <div class="eval-grid" id="evalGradeCards"></div>
+        <div class="card eval-card" id="evalMisjudgedCard">
+          <div class="section-head section-pad"><h2>误判与漏判</h2><span class="sub">仅基于已标注真实线索；无法判断单列，不计入误判与漏判</span></div>
+          <div id="evalMisjudged" class="eval-pad"></div>
+        </div>
+        <div class="card eval-card">
+          <div class="section-head section-pad"><h2>人工标签分布</h2><span class="sub">评估范围内全部已标注线索</span></div>
+          <div id="evalLabels" class="eval-pad"></div>
+        </div>
+        <div class="card eval-card">
+          <div class="section-head section-pad"><h2>抽样复核</h2><span class="sub">B / C 分层随机抽样，可复现；默认仅抽真实数据</span></div>
+          <div class="eval-pad">
+            <div class="eval-controls">
+              <div class="field"><label for="sampleGrade">抽样层级</label>
+                <select id="sampleGrade"><option value="B,C" selected>B + C 分层</option><option value="B">仅 B 类</option><option value="C">仅 C 类</option></select>
+              </div>
+              <div class="field"><label for="sampleLimit">每层条数（1–100）</label><input id="sampleLimit" type="number" min="1" max="100" value="10"></div>
+              <div class="field"><label for="sampleSeed">随机种子（留空自动生成）</label><input id="sampleSeed" type="text" maxlength="64" placeholder="例如 20261222" autocomplete="off"></div>
+              <label class="clean-toggle eval-check"><input type="checkbox" id="sampleOnlyUnannotated" checked><span>仅抽未标注线索</span></label>
+              <div class="eval-controls-actions"><button class="btn primary sm" type="button" id="btnRunSample"><svg aria-hidden="true"><use href="#i-filter"></use></svg>抽取样本</button></div>
+            </div>
+            <div class="eval-callout">同一随机种子 + 同一范围可复现同一批样本；每层独立抽取，样本不重复。默认仅抽真实数据，演示数据不进入抽样池；盲标下自动混合 B / C 两层并打乱顺序，不再按层级分别抽样。A 类走下方“优先复核”固定入口。</div>
+            <div class="eval-callout hidden" id="sampleBlindHint">盲标模式：已禁用单层选择，自动混合 B/C 两层并打乱顺序；样本不显示分层等级，空样本也不返回分层信息。</div>
+            <div id="sampleResult"></div>
+          </div>
+        </div>
+        <div class="card eval-card">
+          <div class="section-head section-pad"><h2>复核入口</h2></div>
+          <div class="eval-pad">
+            <div class="eval-actions">
+              <button class="btn primary sm" type="button" id="btnReviewA"><svg aria-hidden="true"><use href="#i-users"></use></svg>优先复核 A 类未标注线索</button>
+              <button class="btn ghost sm" type="button" id="btnReviewUnannotated">查看全部未标注线索</button>
+            </div>
+            <div class="eval-callout" id="evalDefinition"></div>
+          </div>
+        </div>
+      </section>
+
       <!-- ============ 系统设置 ============ -->
       <section class="view" id="view-settings">
         <div class="settings-grid">
@@ -484,7 +553,7 @@
                 <div class="field"><label for="setMaxComments">每视频默认评论上限</label><input id="setMaxComments" type="number" min="1" max="500"></div>
                 <div class="field"><label for="setDelayMin">采集最小间隔（秒）</label><input id="setDelayMin" type="number" step="0.1" min="0.5" max="30"></div>
                 <div class="field"><label for="setDelayMax">采集最大间隔（秒）</label><input id="setDelayMax" type="number" step="0.1" min="0.5" max="60"></div>
-                <div class="field span-2"><label for="setKeepDays">数据保留天数 <small>用于清理超期 C 类无备注线索</small></label><input id="setKeepDays" type="number" min="1" max="3650"></div>
+                <div class="field span-2"><label for="setKeepDays">数据保留天数 <small>用于清理超期 C 类无备注且无人工标注线索</small></label><input id="setKeepDays" type="number" min="1" max="3650"></div>
               </div>
               <div class="settings-foot"><button class="btn primary" type="submit" id="btnSaveSettings"><svg aria-hidden="true"><use href="#i-check"></use></svg>保存设置</button></div>
             </form>
@@ -498,7 +567,7 @@
                 <button class="btn ghost block" type="button" id="btnExportAll"><svg aria-hidden="true"><use href="#i-download"></use></svg>导出全部线索 CSV</button>
                 <button class="btn soft block" type="button" id="btnRescoreAll"><svg aria-hidden="true"><use href="#i-sparkles"></use></svg>重新计算全部评分与分类</button>
                 <button class="btn ghost block" type="button" id="btnCleanupExpired"><svg aria-hidden="true"><use href="#i-trash"></use></svg>清理过期低意向线索（按保留天数）</button>
-                <label class="clean-toggle" style="font-size:12px;margin-top:-2px" title="默认仅清理真实活跃时间明确超期的线索；勾选后才会对活跃时间未知的线索按最近采集时间清理">
+                <label class="clean-toggle" style="font-size:12px;margin-top:-2px" title="默认仅清理真实活跃时间明确超期的线索；勾选后才会对活跃时间未知的线索按最近采集时间清理。有人工标注的线索始终受保护，不会被自动清理">
                   <input type="checkbox" id="chkCleanupIncludeUnknown">
                   <span>按采集时间包含“活跃时间未知”线索（默认关闭）</span>
                 </label>

@@ -1522,3 +1522,120 @@ input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--accent);
     animation-duration: 0.01ms !important;
   }
 }
+
+/* ============ P1-07 人工标注 · 盲标 · 标注评估 ============ */
+.blind-toggle { border-color: var(--border); }
+.blind-banner {
+  display: flex; align-items: flex-start; gap: 8px;
+  padding: 10px 14px; margin-bottom: 14px;
+  background: var(--accent-soft); border: 1px solid var(--accent-border);
+  border-radius: var(--radius-md); color: #1e3a8a; font-size: 12.5px; line-height: 1.55;
+}
+.blind-banner svg { width: 15px; height: 15px; flex: none; margin-top: 2px; }
+.blind-pill { display: inline-flex; align-items: center; gap: 5px; background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }
+.blind-pill svg { width: 12px; height: 12px; }
+
+.annotation-tag {
+  display: inline-flex; align-items: center; height: 22px; padding: 0 8px;
+  border-radius: 999px; font-size: 11.5px; font-weight: 600; white-space: nowrap;
+  border: 1px solid var(--border); background: var(--neutral-soft); color: var(--text-2);
+}
+.annotation-tag.empty { font-weight: 500; color: var(--muted); background: transparent; border-style: dashed; }
+.annotation-tag.ann-high_intent { background: var(--ok-soft); color: var(--ok); border-color: var(--ok-border); }
+.annotation-tag.ann-normal_consult { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+.annotation-tag.ann-invalid { background: var(--neutral-soft); color: var(--muted); border-color: var(--border); }
+.annotation-tag.ann-peer_org { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-border); }
+.annotation-tag.ann-non_target { background: #f5f3ff; color: #5b21b6; border-color: #ddd6fe; }
+.annotation-tag.ann-unknown { background: var(--surface-subtle); color: var(--text-2); border-color: var(--border-strong); }
+.annotation-cell { display: flex; align-items: center; }
+
+.annotation-section { border: 1px solid var(--border); border-radius: var(--radius-md); padding: 14px; background: var(--surface-subtle); }
+.annotation-section .card-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.annotation-section .card-head-row h3 { margin: 0; }
+.annotation-status { font-size: 12px; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
+.annotation-options { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.annotation-option {
+  display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 11px;
+  border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--surface);
+  font-size: 12.5px; color: var(--text-2); cursor: pointer; user-select: none; transition: border-color .12s, background .12s;
+}
+.annotation-option:hover { border-color: var(--accent-border); background: var(--accent-soft); }
+.annotation-option input { accent-color: var(--accent); margin: 0; }
+.annotation-option:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.annotation-section .field { margin-top: 8px; }
+.annotation-section .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.annotation-section textarea, .annotation-section input[type="text"] { width: 100%; }
+.annotation-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.annotation-meta { font-size: 11.5px; color: var(--muted); }
+.annotation-section .eval-callout { margin-top: 10px; }
+
+/* 评估页 */
+.eval-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; margin-bottom: 12px; flex-wrap: wrap; }
+.eval-head h2 { margin: 0 0 4px; font-size: 16px; font-weight: 600; }
+.eval-muted { color: var(--muted); font-size: 12px; }
+.eval-progress { padding: 14px 16px; margin-bottom: 12px; }
+.eval-progress-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.eval-stat { background: var(--surface-subtle); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.eval-stat small { font-size: 11.5px; color: var(--muted); }
+.eval-stat b { font-size: 20px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+.eval-stat small.hint { color: var(--muted-2, var(--muted)); font-size: 11px; line-height: 1.35; }
+.eval-label-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 18px; }
+.eval-label-row { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.eval-label-track { flex: 1; height: 6px; background: var(--neutral-soft); border-radius: 999px; overflow: hidden; min-width: 24px; }
+.eval-label-track .fill { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
+.eval-label-count { width: 34px; text-align: right; font-variant-numeric: tabular-nums; color: var(--text-2); font-weight: 600; }
+.eval-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
+.eval-grade-card { padding: 14px 16px; border-top: 3px solid var(--border-strong); }
+.eval-grade-card.grade-A { border-top-color: var(--ok); }
+.eval-grade-card.grade-B { border-top-color: var(--warn); }
+.eval-grade-card.grade-C { border-top-color: var(--muted-2); }
+.eval-grade-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.eval-grade-main { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+.eval-grade-main b { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.eval-grade-main small { color: var(--muted); font-size: 12px; }
+.eval-grade-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); }
+.eval-grade-meta b { color: var(--text); font-variant-numeric: tabular-nums; }
+.eval-card { margin-bottom: 12px; }
+.eval-pad { padding: 8px 16px 16px; }
+.eval-callout { margin-top: 10px; padding: 9px 12px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: var(--radius-md); font-size: 12px; color: var(--text-2); line-height: 1.6; }
+.eval-mis-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.eval-mis-card { border: 1px solid var(--border); border-radius: var(--radius-md); padding: 12px 14px; background: var(--surface); display: flex; flex-direction: column; gap: 6px; }
+.eval-mis-title { font-size: 13px; font-weight: 600; color: var(--text); display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
+.eval-mis-title .eval-muted { font-weight: 400; }
+.eval-mis-num { font-size: 24px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+.eval-mis-num small { font-size: 12px; font-weight: 400; color: var(--muted); }
+.eval-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.eval-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; background: var(--surface-subtle); border: 1px solid var(--border); font-size: 12px; color: var(--text-2); }
+.eval-chip b { color: var(--text); font-variant-numeric: tabular-nums; }
+.eval-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; margin-top: 4px; }
+.eval-controls .field { flex: 0 1 170px; min-width: 140px; margin: 0; }
+.eval-controls .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.eval-controls .field input, .eval-controls .field select { width: 100%; height: 34px; padding: 0 9px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--surface); font-size: 12.5px; color: var(--text); }
+.eval-check { height: 34px; }
+.eval-controls-actions { display: flex; align-items: center; }
+.eval-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.sample-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; font-size: 12px; color: var(--text-2); margin: 12px 0 8px; padding-top: 10px; border-top: 1px dashed var(--border); }
+.sample-item { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.sample-item:last-child { border-bottom: none; }
+.sample-main { min-width: 0; flex: 1; }
+.sample-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 13px; }
+.sample-text { font-size: 12.5px; color: var(--text-2); margin-top: 3px; line-height: 1.5; overflow-wrap: anywhere; }
+.sample-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+.sample-item .btn { flex: none; }
+
+@media (max-width: 1120px) {
+  .eval-progress-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (max-width: 720px) {
+  .eval-grid, .eval-mis-grid, .eval-label-list { grid-template-columns: minmax(0, 1fr); }
+  .eval-progress-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .eval-controls .field { flex: 1 1 140px; }
+  .annotation-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .annotation-option { justify-content: flex-start; }
+  .sample-item { flex-direction: column; }
+  .eval-head, .eval-pad, .eval-progress { padding-left: 12px; padding-right: 12px; }
+}
+@media (max-width: 380px) {
+  .nav { gap: 0; }
+  .nav-item { width: 48px; }
+}

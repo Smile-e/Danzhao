@@ -30,13 +30,23 @@
     keywords: { eyebrow: "KEYWORD LAB", title: "关键词库", subtitle: "围绕目标年份、省份和考生身份配置搜索词，决定每天能发现什么线索。" },
     tasks: { eyebrow: "COLLECTION TASKS", title: "采集任务", subtitle: "先用演示模式熟悉流程，登录后切换到真实采集，自动完成搜索、评论读取、去重与评分。" },
     import: { eyebrow: "DATA PIPELINE", title: "数据导入", subtitle: "接入其他工具或自有脚本采集的公开评论，统一去重、合并证据并计算意向分。" },
+    evaluation: { eyebrow: "ANNOTATION & EVALUATION", title: "标注评估", subtitle: "独立人工标注与自动评分对照：查看各自动等级的高意向精确率、误判与漏判，支持盲标与分层抽样复核。" },
     settings: { eyebrow: "SYSTEM SETTINGS", title: "系统设置", subtitle: "调整目标届别、识别阈值与采集参数，管理本地数据和运行环境。" },
   };
+  // 六类人工标签（与后端 service.ANNOTATION_LABELS 保持一致，仅用于前端渲染）
+  const ANNOTATION_LABELS = {
+    high_intent: "高意向", normal_consult: "普通咨询", invalid: "无效线索",
+    peer_org: "同行机构", non_target: "非目标学生", unknown: "无法判断",
+  };
+  const BLIND_KEY = "radar_blind_mode";
+  function readBlindMode() { try { return window.localStorage.getItem(BLIND_KEY) === "1"; } catch (error) { return false; } }
+  function writeBlindMode(on) { try { window.localStorage.setItem(BLIND_KEY, on ? "1" : "0"); } catch (error) { /* 忽略存储不可用 */ } }
 
   const emptyFilters = () => ({
     q: "", grade: "", status: "", data_mode: "", has_contact: "",
     persona: "", need_type: "", year_tag: "", region: "", keyword: "",
     hide_noise: "", hide_creator: "", due_follow: "", deleted: "",
+    annotation: "", annotation_label: "",
   });
 
   const state = {
@@ -58,6 +68,17 @@
     manualContactOpen: false,
     pendingConfirm: null,
     filterDebounce: null,
+    blindMode: readBlindMode(),
+    evaluation: null,
+    sample: null,
+    leadsSeq: 0,
+    evalSeq: 0,
+    sampleSeq: 0,
+    openLeadSeq: 0,
+    annotationSeqByLead: {},
+    annotationCommittedSeqByLead: {},
+    annotationLatestByLead: {},
+    annotationDraftSeqByLead: {},
   };
 
   // ---------- 基础工具 ----------
@@ -189,7 +210,11 @@
     if (eyebrow) eyebrow.textContent = meta.eyebrow;
     $("#pageTitle").textContent = meta.title; $("#pageSubtitle").textContent = meta.subtitle;
     try {
-      if (view === "leads") await Promise.all([loadOverview(), loadLeads(state.leads.page || 1)]);
+      if (view === "leads") {
+        if (state.blindMode) { applyBlindMask(); await loadLeads(state.leads.page || 1); }
+        else await Promise.all([loadOverview(), loadLeads(state.leads.page || 1)]);
+      }
+      else if (view === "evaluation") await loadEvaluation();
       else if (view === "keywords") await loadKeywords();
       else if (view === "tasks") { await Promise.all([loadKeywords(), loadSystem(), loadTasks()]); renderTaskModeHint(); syncTaskIpFilter(); scheduleTaskPoll(); }
       else if (view === "settings") await Promise.all([loadSystem(), loadSettings()]);
@@ -228,6 +253,8 @@
     });
   }
   function renderOverview() {
+    // 盲标模式下不渲染任何自动评分总览（含演示横幅、侧栏占比与高意向计数），避免后台轮询把隐藏信息重新显示出来
+    if (state.blindMode) return;
     const data = state.overview;
     if (!data) return;
     const k = data.kpis, total = Number(k.total || 0);
@@ -285,6 +312,228 @@
     } else banner.classList.add("hidden");
     syncKpiActiveState();
     updateLiveDot();
+    applyBlindMask();
+  }
+
+  // 盲标模式下的界面遮蔽：隐藏全部自动评分相关指标，仅保留人工标注进度。
+  function applyBlindMask() {
+    const on = !!state.blindMode;
+    const kpi = $("#kpiGrid"), analytics = $("#analyticsPanel"), banner = $("#blindBanner"), evalBanner = $("#evalBlindBanner");
+    if (kpi) kpi.classList.toggle("hidden", on);
+    if (analytics) analytics.classList.toggle("hidden", on);
+    if (banner) banner.classList.toggle("hidden", !on);
+    if (evalBanner) evalBanner.classList.toggle("hidden", !on);
+    const misCard = $("#evalMisjudgedCard"); if (misCard) misCard.classList.toggle("hidden", on);
+    if (on) {
+      const demo = $("#demoBanner"); if (demo) demo.classList.add("hidden");
+      const nav = $("#navLeadCount"); if (nav) nav.textContent = "—";
+      const sideText = $("#sideIntentText"); if (sideText) sideText.textContent = "盲标模式 · 已隐藏自动评分";
+      const sideBar = $("#sideIntentBar"); if (sideBar) sideBar.style.width = "0%";
+    }
+    const c1 = $("#toggleBlindMode"), c2 = $("#toggleBlindModeEval");
+    if (c1) c1.checked = on;
+    if (c2) c2.checked = on;
+    const sortSel = $("#filterSort");
+    if (sortSel) {
+      sortSel.disabled = on;
+      if (on) sortSel.value = "last_collected";
+      else sortSel.value = state.leads.sort || "score";
+    }
+    ["#filterGrade", "#filterPersona", "#filterNeed", "#filterYear", "#toggleCleanMode"].forEach((sel) => {
+      const node = $(sel); if (node) node.disabled = on;
+    });
+    $$("[data-quick]", $("#quickTabs")).forEach((tab) => {
+      const blocked = on && (tab.dataset.quick === "priority" || tab.dataset.quick === "target_year");
+      tab.disabled = blocked;
+      tab.title = blocked ? "盲标模式下不可用" : "";
+    });
+    const reviewA = $("#btnReviewA");
+    if (reviewA) { reviewA.disabled = on; reviewA.title = on ? "盲标模式下不可按自动分级复核" : ""; }
+    const sampleGrade = $("#sampleGrade");
+    if (sampleGrade) {
+      sampleGrade.disabled = on;
+      sampleGrade.title = on ? "盲标模式下已禁用单层选择，自动混合 B/C 两层" : "";
+    }
+    const sampleHint = $("#sampleBlindHint");
+    if (sampleHint) sampleHint.classList.toggle("hidden", !on);
+    if (on) { const clean = $("#toggleCleanMode"); if (clean) clean.checked = false; }
+  }
+
+  // ---------- 人工标注评估 ----------
+  function fmtPct(value) {
+    if (value == null || Number.isNaN(Number(value))) return "—";
+    return `${(Number(value) * 100).toFixed(1)}%`;
+  }
+  function renderEvaluation() {
+    const data = state.evaluation;
+    if (!data) { $("#evalProgress").innerHTML = `<div class="eval-muted">正在读取评估数据…</div>`; return; }
+    const blind = data.blind === true || state.blindMode;
+    $("#evalScopeText").textContent = `评估范围：${data.scope?.description || "—"}（已删除线索不计入）`;
+    const labels = data.labels || {};
+    const labelRows = Object.entries(ANNOTATION_LABELS).map(([key, label]) => {
+      const count = Number(labels[key] || 0);
+      const share = data.annotated ? Math.round((count / data.annotated) * 100) : 0;
+      return `<div class="eval-label-row"><span class="annotation-tag ann-${key}">${esc(label)}</span><span class="eval-label-track"><span class="fill" style="width:${share}%"></span></span><span class="eval-label-count">${count}</span></div>`;
+    }).join("");
+
+    if (blind) {
+      $("#evalProgress").innerHTML = `<div class="eval-progress-grid">
+          <div class="eval-stat"><small>已标注</small><b>${data.annotated}</b></div>
+          <div class="eval-stat"><small>未标注</small><b>${data.unannotated}</b></div>
+        </div>
+        <div class="eval-callout">盲标中已隐藏自动分级分布、高意向精确率、误判与漏判统计，仅显示人工标注进度与标签分布。</div>
+        <div class="eval-label-list">${labelRows}</div>`;
+      $("#evalGradeCards").innerHTML = "";
+      $("#evalMisjudged").innerHTML = `<div class="eval-muted">盲标中已隐藏误判与漏判统计。</div>`;
+      $("#evalLabels").innerHTML = `<div class="eval-muted">盲标模式下仅显示上方的人工标注进度与标签分布。</div>`;
+      $("#evalDefinition").innerHTML = "盲标口径：高意向精确率 = 人工标为高意向的条数 ÷ 有效标注数（已标注 − 无法判断）；覆盖率 = 已标注条数 ÷ 评估范围总数；无法判断单列，不计入误判与漏判。";
+      applyBlindMask();
+      return;
+    }
+
+    const total = Number(data.total || 0), annotated = Number(data.annotated || 0), unannotated = Number(data.unannotated || 0);
+    const unknownCount = Number(labels.unknown || 0);
+    const validAnnotated = data.valid_annotated != null ? Number(data.valid_annotated) : Math.max(0, annotated - unknownCount);
+    $("#evalProgress").innerHTML = `<div class="eval-progress-grid">
+        <div class="eval-stat"><small>评估范围总数</small><b>${total}</b></div>
+        <div class="eval-stat"><small>已标注</small><b>${annotated}</b></div>
+        <div class="eval-stat"><small>未标注</small><b>${unannotated}</b></div>
+        <div class="eval-stat"><small>标注覆盖率</small><b>${fmtPct(data.coverage)}</b></div>
+        <div class="eval-stat"><small>有效标注</small><b>${validAnnotated}</b><small class="hint">已标注 − 无法判断</small></div>
+        <div class="eval-stat"><small>无法判断</small><b>${unknownCount}</b><small class="hint">单列，不进精确率分母</small></div>
+        <div class="eval-stat"><small>人工高意向</small><b>${data.high_intent}</b></div>
+        <div class="eval-stat"><small>整体高意向精确率</small><b>${fmtPct(data.high_intent_rate)}</b><small class="hint">高意向 ÷ 有效标注</small></div>
+      </div>
+      <div class="eval-label-list">${labelRows}</div>`;
+
+    const grades = data.grades || {};
+    $("#evalGradeCards").innerHTML = ["A", "B", "C"].map((g) => {
+      const b = grades[g] || {};
+      const rate = b.high_intent_rate;
+      const bUnknown = Number(b.labels?.unknown || 0);
+      const bValid = b.valid_annotated != null ? Number(b.valid_annotated) : Math.max(0, Number(b.annotated || 0) - bUnknown);
+      return `<div class="card eval-card eval-grade-card grade-${g}">
+        <div class="eval-grade-head"><span class="grade-pill grade-${g}">自动 ${g} 类</span><span class="eval-muted">${b.annotated || 0} / ${b.total || 0} 已标注</span></div>
+        <div class="eval-grade-main"><b>${fmtPct(rate)}</b><small>高意向精确率${rate == null ? "（尚无有效标注）" : ""}</small></div>
+        <div class="eval-grade-meta">
+          <span>总数 <b>${b.total || 0}</b></span><span>已标注 <b>${b.annotated || 0}</b></span>
+          <span>未标注 <b>${b.unannotated || 0}</b></span><span>高意向 <b>${b.high_intent || 0}</b></span>
+          <span>有效标注 <b>${bValid}</b></span><span>无法判断 <b>${bUnknown}</b></span>
+          <span>覆盖率 <b>${fmtPct(b.coverage)}</b></span>
+        </div>
+      </div>`;
+    }).join("");
+
+    const m = data.misjudged || {};
+    const fpLabels = m.false_positive_labels || {};
+    const fpRows = ["normal_consult", "invalid", "peer_org", "non_target"].map((key) => `<span class="eval-chip">${esc(ANNOTATION_LABELS[key])} <b>${Number(fpLabels[key] || 0)}</b></span>`).join("");
+    const ml = m.missed_labels || {};
+    $("#evalMisjudged").innerHTML = `<div class="eval-mis-grid">
+        <div class="eval-mis-card">
+          <div class="eval-mis-title">误判（误报）<span class="eval-muted">自动 A 类，但人工明确判为误判</span></div>
+          <div class="eval-mis-num">${m.false_positive_total ?? 0}<small> 条</small></div>
+          <div class="eval-chips">${fpRows}</div>
+          <div class="eval-chips"><span class="eval-chip">无法判断 <b>${m.unknown_total ?? 0}</b><span class="eval-muted">（单列，不计入误判）</span></span></div>
+          <div class="eval-muted">误判只统计人工明确判为普通咨询/无效线索/同行机构/非目标学生的自动 A 类线索；“无法判断”单列，不计入误判，也不计入精确率分母。</div>
+        </div>
+        <div class="eval-mis-card">
+          <div class="eval-mis-title">漏判（漏报）<span class="eval-muted">自动 B / C 类，但人工标为高意向</span></div>
+          <div class="eval-mis-num">${m.missed_total ?? 0}<small> 条</small></div>
+          <div class="eval-chips"><span class="eval-chip">自动 B 类漏判 <b>${ml.B || 0}</b></span><span class="eval-chip">自动 C 类漏判 <b>${ml.C || 0}</b></span></div>
+          <div class="eval-muted">漏判只统计人工明确标为“高意向”的线索；人工“无法判断”不计入漏判。</div>
+        </div>
+      </div>`;
+    $("#evalLabels").innerHTML = `<div class="eval-label-list">${labelRows}</div>`;
+    $("#evalDefinition").innerHTML = `<b>口径说明：</b>高意向精确率 = 高意向数 ÷ 有效标注数（已标注 − 无法判断）；覆盖率 = 已标注 ÷ 评估范围总数；有效标注 = 已标注 − 无法判断；误判 = 自动 A 中人工明确判为普通咨询/无效线索/同行机构/非目标学生；漏判 = 自动 B/C 中人工明确标为高意向；未标注与无法判断不进精确率分母；无法判断不计入误判与漏判。`;
+    applyBlindMask();
+  }
+  async function loadEvaluation() {
+    const seq = ++state.evalSeq;
+    const blind = state.blindMode;
+    try {
+      const data = await api(`/api/annotations/evaluation${blind ? "?blind=1" : ""}`);
+      if (seq !== state.evalSeq || blind !== state.blindMode) return;
+      state.evaluation = data;
+      renderEvaluation();
+    } catch (error) { if (seq === state.evalSeq) showError(error); }
+  }
+  function renderSample() {
+    const holder = $("#sampleResult");
+    const data = state.sample;
+    if (!data) { holder.innerHTML = ""; return; }
+    const blind = data.blind === true || state.blindMode;
+    const layerText = blind
+      ? `盲标模式：各层已合并并打乱顺序，共 ${data.layers?.[0]?.sampled ?? data.items.length} 条`
+      : (data.layers || []).map((layer) => `${layer.grade} 类：候选 ${layer.population} 条，抽中 ${layer.sampled} 条`).join(" · ");
+    const emptyText = blind
+      ? "盲标模式：没有符合条件的样本，可取消“仅抽未标注”后重试。"
+      : "没有符合条件的样本，可调整层级或取消“仅抽未标注”。";
+    const itemsHtml = (data.items || []).length
+      ? data.items.map((lead) => `<div class="sample-item" data-sample-lead="${lead.id}">
+          <div class="sample-main">
+            <div class="sample-title"><b>${esc(lead.nickname)}</b>${lead.data_mode === "demo" ? `<span class="mini-tag demo">演示</span>` : ""}${annotationTagHtml(lead.annotation)}</div>
+            <div class="sample-text">${esc(lead.latest_text || "暂无评论正文")}</div>
+            <div class="sample-meta">${esc(lead.ip_location || "IP 未知")} · ${lead.evidence_count || 0} 条证据</div>
+          </div>
+          <button class="btn soft xs" type="button" data-open-lead="${lead.id}">查看并标注 ${icon("arrow")}</button>
+        </div>`).join("")
+      : `<div class="eval-muted">${emptyText}</div>`;
+    holder.innerHTML = `<div class="sample-head"><span>随机种子 <b class="mono">${esc(data.seed)}</b> · 每层 ${data.limit} 条 · ${data.only_unannotated ? "仅未标注" : "全部线索"}</span><span class="eval-muted">${esc(layerText)}</span></div>${itemsHtml}`;
+  }
+  async function runSample() {
+    const button = $("#btnRunSample");
+    const blind = state.blindMode;
+    const params = new URLSearchParams();
+    // 盲标下不发送单层选择：后端强制合并 B/C 两层
+    if (!blind) { const grade = $("#sampleGrade").value; if (grade) params.set("grade", grade); }
+    const limit = $("#sampleLimit").value.trim(); if (limit !== "") params.set("limit", limit);
+    const seed = $("#sampleSeed").value.trim(); if (seed) params.set("seed", seed);
+    if ($("#sampleOnlyUnannotated").checked) params.set("only_unannotated", "1");
+    if (blind) params.set("blind", "1");
+    const seq = ++state.sampleSeq;
+    button.disabled = true;
+    try {
+      const data = await api(`/api/annotations/sample?${params.toString()}`);
+      if (seq !== state.sampleSeq || blind !== state.blindMode) return;
+      state.sample = data;
+      $("#sampleSeed").value = data.seed || "";
+      renderSample();
+      if (blind) toast("盲标抽样完成：已隐藏分层等级并打乱顺序");
+    } catch (error) { if (seq === state.sampleSeq) showError(error); } finally { button.disabled = false; }
+  }
+  function goReviewLeads(grade, annotation) {
+    state.filters = { ...emptyFilters(), data_mode: "real", annotation: annotation || "" };
+    if (grade && !state.blindMode) state.filters.grade = grade;
+    if (state.leads.sort === "deleted_at") state.leads.sort = "score";
+    state.quickView = "custom";
+    state.leads.page = 1;
+    syncFilterControls();
+    switchView("leads");
+  }
+  function setBlindMode(on) {
+    state.blindMode = !!on;
+    writeBlindMode(state.blindMode);
+    if (state.blindMode) {
+      state.filters.grade = ""; state.filters.persona = ""; state.filters.need_type = ""; state.filters.year_tag = "";
+      state.filters.hide_noise = ""; state.filters.hide_creator = "";
+      if (state.quickView === "priority" || state.quickView === "target_year") state.quickView = "all";
+    }
+    // 切换盲标会改变抽样口径：丢弃在途抽样结果，并恢复默认的 B/C 混合选择
+    state.sample = null;
+    state.sampleSeq++;
+    const sr = $("#sampleResult"); if (sr) sr.innerHTML = "";
+    const sg = $("#sampleGrade"); if (sg) sg.value = "B,C";
+    syncFilterControls();
+    applyBlindMask();
+    if (state.view === "leads") {
+      if (!state.blindMode) loadOverview().catch(() => {});
+      loadLeads(1).catch(showError);
+      if (state.currentLead && $("#leadDrawer").classList.contains("open")) openLead(state.currentLead.id);
+    } else if (state.view === "evaluation") {
+      if (state.blindMode) { state.evaluation = null; renderEvaluation(); }
+      loadEvaluation().catch(() => {});
+    }
+    toast(state.blindMode ? "盲标模式已开启：已隐藏自动评分、分级、画像与误判统计" : "盲标模式已关闭：已恢复完整视图");
   }
 
   // ---------- 线索池 ----------
@@ -305,7 +554,10 @@
     $("#filterStatus").value = state.filters.status || "";
     $("#filterMode").value = state.filters.data_mode || "";
     $("#filterContact").value = state.filters.has_contact || "";
+    $("#filterAnnotation").value = state.filters.annotation || "";
+    $("#filterAnnotationLabel").value = state.filters.annotation_label || "";
     $("#toggleCleanMode").checked = state.filters.hide_noise === "1" && state.filters.hide_creator === "1";
+    $("#toggleBlindMode").checked = !!state.blindMode;
     $("#filterSort").value = state.leads.sort || "score";
     $("#filterPageSize").value = String(state.leads.page_size || 20);
     $$(".quick-tab", $("#quickTabs")).forEach((tab) => {
@@ -322,6 +574,9 @@
     if (state.filters.keyword) chips.push({ key: "keyword", label: `关键词：${state.filters.keyword}` });
     if (state.filters.due_follow === "1") chips.push({ key: "due_follow", label: "今日及逾期应回访" });
     if (state.filters.hide_creator === "1" && state.filters.hide_noise !== "1") chips.push({ key: "hide_creator", label: "排除机构号" });
+    if (state.filters.annotation === "annotated") chips.push({ key: "annotation", label: "人工：已标注" });
+    if (state.filters.annotation === "unannotated") chips.push({ key: "annotation", label: "人工：未标注" });
+    if (state.filters.annotation_label) chips.push({ key: "annotation_label", label: `人工标签：${ANNOTATION_LABELS[state.filters.annotation_label] || state.filters.annotation_label}` });
     if (!chips.length) {
       holder.classList.add("hidden");
       holder.innerHTML = "";
@@ -334,6 +589,10 @@
   }
 
   function applyQuickView(mode) {
+    if (state.blindMode && (mode === "priority" || mode === "target_year")) {
+      toast("盲标模式下不可按自动分级或画像筛选，请使用人工标注筛选", "error");
+      return;
+    }
     const cleanOn = $("#toggleCleanMode").checked;
     state.quickView = mode;
     state.filters = emptyFilters();
@@ -365,11 +624,18 @@
 
   async function loadLeads(page = 1) {
     const targetPage = Math.max(1, Number(page) || 1);
-    const params = buildFilterParams({ page: targetPage, page_size: state.leads.page_size, sort: state.leads.sort });
-    const data = await api(`/api/leads?${params.toString()}`);
-    state.leads = { ...state.leads, items: data.items, total: data.total, page: data.page, pages: data.pages, selected: new Set() };
-    if (data.total > 0 && data.page > data.pages) return loadLeads(data.pages);
-    renderLeads();
+    const blind = state.blindMode;
+    const seq = ++state.leadsSeq;
+    const params = buildFilterParams({ page: targetPage, page_size: state.leads.page_size, sort: blind ? "last_collected" : state.leads.sort });
+    if (blind) params.set("blind", "1");
+    try {
+      const data = await api(`/api/leads?${params.toString()}`);
+      // 丢弃过期响应：期间又发起了新请求，或盲标模式已切换
+      if (seq !== state.leadsSeq || blind !== state.blindMode) return;
+      state.leads = { ...state.leads, items: data.items, total: data.total, page: data.page, pages: data.pages, selected: new Set() };
+      if (data.total > 0 && data.page > data.pages) return loadLeads(data.pages);
+      renderLeads();
+    } catch (error) { if (seq === state.leadsSeq) showError(error); }
   }
   function contactLines(contact) {
     const lines = [];
@@ -384,7 +650,13 @@
   function statusOptions(selected) {
     return Object.entries(STATUS).map(([value, meta]) => `<option value="${value}" ${value === selected ? "selected" : ""}>${meta.label}</option>`).join("");
   }
+  function annotationTagHtml(annotation) {
+    if (!annotation || !annotation.label) return `<span class="annotation-tag empty">未标注</span>`;
+    const text = annotation.label_text || ANNOTATION_LABELS[annotation.label] || annotation.label;
+    return `<span class="annotation-tag ann-${esc(annotation.label)}">${esc(text)}</span>`;
+  }
   function renderLeadRow(lead) {
+    const blind = state.blindMode || lead.blind === true;
     const contacts = contactLines(lead.contact || {});
     const contactHtml = contacts.length
       ? contacts.map((line) => `<div class="contact-line"><span class="kind">${line.kind}</span><span class="val" title="${esc(line.value)}">${esc(line.value)}</span></div>`).join("")
@@ -396,11 +668,16 @@
     const personaClass = persona === "未识别" ? "plain" : "persona";
     const needClass = need === "其他" ? "plain" : "need";
     const yearClass = yearTag === "未提及" ? "plain" : "year";
-    const classifyHtml = `<div class="classify-cell"><div class="classify-main">
+    const classifyHtml = blind
+      ? `<span class="empty-note">盲标中已隐藏</span>`
+      : `<div class="classify-cell"><div class="classify-main">
       <span class="profile-tag ${personaClass}">${esc(persona)}</span>
       <span class="profile-tag ${needClass}">${esc(need)}</span>
       <span class="profile-tag ${yearClass}">${esc(yearTag)}</span>
     </div><div class="classify-advice" title="${esc(lead.advice || "")}">${esc(lead.advice || "")}</div></div>`;
+    const scoreHtml = blind
+      ? `<div class="score-cell"><span class="soft-pill blind-pill">${icon("shield")} 盲标中 · 已隐藏</span></div>`
+      : `<div class="score-cell"><div class="score-line"><span class="score-num">${lead.score}</span><span class="grade-pill grade-${lead.grade}">${lead.grade} · ${GRADE[lead.grade]?.label || ""}</span></div><div class="score-reasons">${signalChips(lead.signals, 2)}</div></div>`;
     let followBadge = "";
     if (lead.next_follow_at && !["converted", "invalid"].includes(lead.status)) {
       const dateStr = lead.next_follow_at.slice(0, 10);
@@ -419,8 +696,9 @@
       : `<button class="row-action" type="button" data-open-lead="${lead.id}">详情 ${icon("arrow")}</button>`;
     return `<tr data-lead-id="${lead.id}">
       <td><input type="checkbox" class="lead-check" data-id="${lead.id}" aria-label="选择 ${esc(lead.nickname)}" ${state.leads.selected.has(lead.id) ? "checked" : ""}></td>
-      <td><div class="user-cell">${avatarHtml(lead.nickname)}<div style="min-width:0"><div class="nick" title="${esc(lead.nickname)}">${esc(lead.nickname)}</div><div class="meta"><span>${esc(ipText)}</span>${profileInline}${lead.data_mode === "demo" ? `<span class="mini-tag demo">演示</span>` : ""}${lead.is_creator ? `<span class="mini-tag creator">机构</span>` : ""}${lead.is_noise ? `<span class="mini-tag noise">水评</span>` : ""}</div></div></div></td>
-      <td><div class="score-cell"><div class="score-line"><span class="score-num">${lead.score}</span><span class="grade-pill grade-${lead.grade}">${lead.grade} · ${GRADE[lead.grade]?.label || ""}</span></div><div class="score-reasons">${signalChips(lead.signals, 2)}</div></div></td>
+      <td><div class="user-cell">${avatarHtml(lead.nickname)}<div style="min-width:0"><div class="nick" title="${esc(lead.nickname)}">${esc(lead.nickname)}</div><div class="meta"><span>${esc(ipText)}</span>${profileInline}${lead.data_mode === "demo" ? `<span class="mini-tag demo">演示</span>` : ""}${!blind && lead.is_creator ? `<span class="mini-tag creator">机构</span>` : ""}${!blind && lead.is_noise ? `<span class="mini-tag noise">水评</span>` : ""}</div></div></div></td>
+      <td>${scoreHtml}</td>
+      <td><div class="annotation-cell">${annotationTagHtml(lead.annotation)}</div></td>
       <td>${classifyHtml}</td>
       <td><div class="comment-cell"><div class="comment-text" title="${esc(lead.latest_text || "")}">${esc(lead.latest_text || "暂无评论正文")}</div><div class="comment-meta"><span class="kw-chip">${esc(lead.source_keyword || "未标记关键词")}</span><span>${lead.evidence_count || 0} 条证据</span>${videoLink}</div></div></td>
       <td><div class="contact-cell">${contactHtml}</div></td>
@@ -444,7 +722,10 @@
     $("#leadEmpty").classList.toggle("hidden", hasItems);
     $("#bulkBar").classList.add("hidden");
     $("#checkAllLeads").checked = false; $("#checkAllLeads").indeterminate = false;
+    $("#tableTotalText").textContent = `共 ${total} 条线索`;
+    $("#pageSizeText").textContent = `第 ${page} / ${pages} 页`;
     if (!hasItems) {
+      $("#pagination").innerHTML = "";
       const filtered = hasActiveFilters();
       $("#leadEmptyTitle").textContent = filtered ? "没有符合条件的线索" : "线索池还是空的";
       $("#leadEmptyDesc").textContent = filtered ? "可以清空筛选条件查看全部线索，或者补充关键词后发起新一轮采集。" : "载入演示数据体验评分与跟进流程，或直接配置关键词发起一次采集。";
@@ -453,8 +734,6 @@
       return;
     }
     $("#leadTableBody").innerHTML = items.map(renderLeadRow).join("");
-    $("#tableTotalText").textContent = `共 ${total} 条线索`;
-    $("#pageSizeText").textContent = `第 ${page} / ${pages} 页`;
     const nums = paginationNumbers(page, pages);
     $("#pagination").innerHTML = `<button class="page-btn" data-page="${page - 1}" ${page <= 1 ? "disabled" : ""}>上一页</button>${nums.map((num) => num === "…" ? `<span style="padding:0 4px;color:var(--muted-2)">…</span>` : `<button class="page-btn ${num === page ? "active" : ""}" data-page="${num}">${num}</button>`).join("")}<button class="page-btn" data-page="${page + 1}" ${page >= pages ? "disabled" : ""}>下一页</button>`;
   }
@@ -474,7 +753,7 @@
   }
   async function updateLeadStatus(leadId, status) {
     try {
-      const data = await api(`/api/leads/${leadId}`, { method: "PATCH", body: { status } });
+      const data = await api(`/api/leads/${leadId}${state.blindMode ? "?blind=1" : ""}`, { method: "PATCH", body: { status } });
       const item = state.leads.items.find((lead) => lead.id === leadId);
       if (item) item.status = status;
       const select = $(`[data-status-select="${leadId}"]`, $("#leadTableBody"));
@@ -484,7 +763,7 @@
         renderLeadDrawer(data.lead);
       }
       toast(`已更新为「${STATUS[status].label}」`);
-      loadOverview().catch(() => {});
+      if (!state.blindMode) loadOverview().catch(() => {});
     } catch (error) { showError(error); loadLeads(state.leads.page).catch(() => {}); }
   }
   function resetLeadFilters() {
@@ -513,6 +792,7 @@
   function closeDrawer() {
     $("#drawerOverlay").classList.remove("open"); $("#leadDrawer").classList.remove("open");
     $("#leadDrawer").setAttribute("aria-hidden", "true"); document.body.style.overflow = "";
+    state.openLeadSeq++;
     state.currentLead = null;
     state.manualContactOpen = false;
   }
@@ -575,8 +855,9 @@
       : "";
 
     const modeTag = lead.data_mode === "demo" ? `<span class="mini-tag demo">演示数据</span>` : `<span class="mini-tag">真实数据</span>`;
-    const creatorTag = lead.is_creator ? `<span class="mini-tag creator">创作者 / 机构号</span>` : "";
-    const noiseTag = lead.is_noise ? `<span class="mini-tag noise">纯水评</span>` : "";
+    const blind = state.blindMode || lead.blind === true;
+    const creatorTag = (!blind && lead.is_creator) ? `<span class="mini-tag creator">创作者 / 机构号</span>` : "";
+    const noiseTag = (!blind && lead.is_noise) ? `<span class="mini-tag noise">纯水评</span>` : "";
     const profileLink = lead.profile_url ? `<a class="btn ghost xs" href="${esc(lead.profile_url)}" target="_blank" rel="noopener noreferrer">${icon("external")}抖音主页</a>` : "";
     const latestVideo = (lead.evidences || []).find((item) => item.video_url);
     const videoBtn = latestVideo ? `<a class="btn soft xs" href="${esc(latestVideo.video_url)}" target="_blank" rel="noopener noreferrer">${icon("play")}来源视频</a>` : "";
@@ -632,9 +913,12 @@
 
     $("#drawerContent").innerHTML = `<div class="drawer-head">${avatarHtml(lead.nickname)}<div class="who"><h2>${esc(lead.nickname)}</h2><div class="sub">${modeTag}${creatorTag}${noiseTag}<span>${esc(regionSummary)}</span><span>·</span><span class="mono" title="${esc(lead.platform_user_id || "")}">${esc(lead.platform_user_id ? `ID ${lead.platform_user_id.slice(0, 18)}${lead.platform_user_id.length > 18 ? "…" : ""}` : "无稳定平台 ID")}</span></div></div>${navHtml}<button class="icon-btn" type="button" id="btnCloseDrawer" aria-label="关闭">${icon("x")}</button></div>
       <div class="drawer-body">
-        <div class="drawer-section"><div class="score-summary-row"><div class="score-stat"><b>${lead.score}</b><small>意向分</small></div><div class="summary-main"><div class="line"><span class="grade-pill grade-${lead.grade}">${lead.grade} · ${GRADE[lead.grade]?.label || ""}</span><span class="soft-pill" style="background:var(--neutral-soft);color:var(--muted)">${lead.evidences?.length || 0} 条评论证据</span></div><div class="meta-text">${esc(summaryText)}</div></div></div><div class="signal-list">${signalsHtml}</div>${creatorOverrideHtml}</div>
+        ${blind
+          ? `<div class="drawer-section"><div class="blind-banner"><svg aria-hidden="true"><use href="#i-shield"></use></svg><span>盲标模式：已隐藏自动评分、分级、画像、评分依据与跟进话术。请仅依据公开评论原文、联系方式与证据时间线独立判断并标注。</span></div></div>`
+          : `<div class="drawer-section"><div class="score-summary-row"><div class="score-stat"><b>${lead.score}</b><small>意向分</small></div><div class="summary-main"><div class="line"><span class="grade-pill grade-${lead.grade}">${lead.grade} · ${GRADE[lead.grade]?.label || ""}</span><span class="soft-pill" style="background:var(--neutral-soft);color:var(--muted)">${lead.evidences?.length || 0} 条评论证据</span></div><div class="meta-text">${esc(summaryText)}</div></div></div><div class="signal-list">${signalsHtml}</div>${creatorOverrideHtml}</div>
         ${classifyCard}
-        <div class="drawer-section"><div class="card-head-row"><h3>跟进话术</h3><span class="muted" style="font-size:11.5px">结合考生画像自动生成</span></div><div class="script-list">${scriptsHtml}</div></div>
+        <div class="drawer-section"><div class="card-head-row"><h3>跟进话术</h3><span class="muted" style="font-size:11.5px">结合考生画像自动生成</span></div><div class="script-list">${scriptsHtml}</div></div>`}
+        ${annotationSectionHtml(lead.annotation || null)}
         <div class="drawer-section"><div class="card-head-row"><h3>联系方式</h3><button class="btn soft xs" type="button" id="btnToggleManualContact">${icon("plus")}补录联系</button></div>${contactsHtml}${manualFormHtml}</div>
         <div class="drawer-section"><h3>跟进记录与回访</h3>
           <div class="follow-grid">
@@ -680,36 +964,238 @@
     $$("[data-creator-override]", $("#drawerContent")).forEach((btn) => {
       btn.addEventListener("click", () => applyCreatorOverride(btn.dataset.creatorOverride));
     });
+    if ($("#btnSaveAnnotation")) $("#btnSaveAnnotation").addEventListener("click", saveAnnotation);
+    if ($("#btnClearAnnotation")) $("#btnClearAnnotation").addEventListener("click", clearAnnotation);
+    const annSection = $("#annotationSection");
+    if (annSection) {
+      const markDraft = () => {
+        bumpAnnotationDraftSeq(lead.id);
+        const saveBtn = $("#btnSaveAnnotation");
+        if (saveBtn) saveBtn.disabled = false;
+      };
+      $$('input[name="annotationLabel"]', annSection).forEach((el) => el.addEventListener("change", markDraft));
+      const noteInput = $("#annotationNote"); if (noteInput) noteInput.addEventListener("input", markDraft);
+      const annotatorInput = $("#annotationAnnotator"); if (annotatorInput) annotatorInput.addEventListener("input", markDraft);
+    }
+  }
+
+  // ---------- 人工标注（独立于自动评分持久化） ----------
+  function annotationSectionHtml(annotation) {
+    const ann = annotation || null;
+    const options = Object.entries(ANNOTATION_LABELS).map(([key, label]) => `
+      <label class="annotation-option">
+        <input type="radio" name="annotationLabel" value="${key}" ${ann && ann.label === key ? "checked" : ""}>
+        <span>${esc(label)}</span>
+      </label>`).join("");
+    const statusText = ann
+      ? `<span class="annotation-tag ann-${esc(ann.label)}">${esc(ann.label_text || ANNOTATION_LABELS[ann.label] || ann.label)}</span>`
+      : `<span class="annotation-tag empty">未标注</span>`;
+    const metaText = ann
+      ? `第 ${Number(ann.revision) || 1} 次修订 · 更新于 ${esc(fmtDateTime(ann.updated_at))}${ann.annotator ? ` · 标注人 ${esc(ann.annotator)}` : ""}`
+      : "尚未人工标注";
+    return `<div class="drawer-section annotation-section" id="annotationSection">
+      <div class="card-head-row"><h3>人工标注</h3><span class="annotation-status">当前：${statusText}</span></div>
+      <div class="annotation-options" role="radiogroup" aria-label="人工标签">${options}</div>
+      <div class="field"><label for="annotationNote">标注备注（可选）</label><textarea id="annotationNote" maxlength="1000" placeholder="记录判断依据，例如：评论明确询问 2027 年单招报名时间，目标考生。">${esc(ann ? ann.note || "" : "")}</textarea></div>
+      <div class="field"><label for="annotationAnnotator">标注人（可选）</label><input id="annotationAnnotator" type="text" maxlength="60" value="${esc(ann ? ann.annotator || "" : "")}" placeholder="例如：张老师" autocomplete="off"></div>
+      <div class="annotation-foot">
+        <button class="btn primary sm" type="button" id="btnSaveAnnotation">${icon("check")}保存标注</button>
+        ${ann ? `<button class="btn ghost sm" type="button" id="btnClearAnnotation">${icon("trash")}清除标注</button>` : ""}
+        <span class="annotation-meta">${metaText}</span>
+      </div>
+      <div class="eval-callout">人工标注单独存放：重新评分、重复采集、修改跟进状态或联系方式、过期清理都不会覆盖或删除；仅手动彻底删除线索时一并删除。</div>
+    </div>`;
+  }
+  // 标注变更后按线索 id 精确回写本地状态（抽屉、线索列表、抽样列表），不依赖“当前抽屉”是谁
+  function syncAnnotationToState(leadId, annotation) {
+    if (leadId == null) return;
+    const value = annotation || null;
+    const match = (lead) => lead && Number(lead.id) === Number(leadId);
+    if (match(state.currentLead)) state.currentLead.annotation = value;
+    const item = state.leads.items.find(match);
+    if (item) item.annotation = value;
+    const samples = (state.sample && state.sample.items) || [];
+    const sampleItem = samples.find(match);
+    if (sampleItem) sampleItem.annotation = value;
+  }
+  // 按当前抽样参数（种子、每层条数、仅未标注、盲标）重新拉取抽样结果，保持范围与评估一致
+  async function refreshSample() {
+    const sample = state.sample;
+    if (!sample) return;
+    const blind = sample.blind === true || state.blindMode;
+    const params = new URLSearchParams();
+    if (!blind) { const grade = $("#sampleGrade") ? $("#sampleGrade").value : ""; if (grade) params.set("grade", grade); }
+    params.set("limit", String(sample.limit || 10));
+    params.set("seed", sample.seed || "");
+    if (sample.only_unannotated) params.set("only_unannotated", "1");
+    if (blind) params.set("blind", "1");
+    const seq = ++state.sampleSeq;
+    try {
+      const data = await api(`/api/annotations/sample?${params.toString()}`);
+      if (seq !== state.sampleSeq || blind !== state.blindMode || !state.sample) return;
+      state.sample = data;
+      const seedInput = $("#sampleSeed"); if (seedInput) seedInput.value = data.seed || "";
+      renderSample();
+    } catch (error) { if (seq === state.sampleSeq) showError(error); }
+  }
+  function annotationLeadKey(leadId) { return String(Number(leadId)); }
+  function getAnnotationSeq(leadId) { return Number(state.annotationSeqByLead[annotationLeadKey(leadId)] || 0); }
+  function nextAnnotationSeq(leadId) {
+    const key = annotationLeadKey(leadId);
+    const next = Number(state.annotationSeqByLead[key] || 0) + 1;
+    state.annotationSeqByLead[key] = next;
+    return next;
+  }
+  function isLatestAnnotationSeq(leadId, seq) { return seq === getAnnotationSeq(leadId); }
+  function getAnnotationCommittedSeq(leadId) { return Number(state.annotationCommittedSeqByLead[annotationLeadKey(leadId)] || 0); }
+  function getAnnotationDraftSeq(leadId) { return Number(state.annotationDraftSeqByLead[annotationLeadKey(leadId)] || 0); }
+  function bumpAnnotationDraftSeq(leadId) {
+    const key = annotationLeadKey(leadId);
+    const next = Number(state.annotationDraftSeqByLead[key] || 0) + 1;
+    state.annotationDraftSeqByLead[key] = next;
+    return next;
+  }
+  function syncAnnotationDrawerStatus(leadId, annotation, draftChanged) {
+    if (!state.currentLead || Number(state.currentLead.id) !== Number(leadId)) return;
+    if (!draftChanged) {
+      renderLeadDrawer(state.currentLead);
+      return;
+    }
+    // 请求在途期间用户已修改草稿：仅同步状态标签、修订信息与清除按钮，不覆盖表单草稿输入
+    const section = $("#annotationSection");
+    if (!section) return;
+    const ann = annotation || null;
+    const statusEl = $(".annotation-status", section);
+    if (statusEl) {
+      const badge = ann
+        ? `<span class="annotation-tag ann-${esc(ann.label)}">${esc(ann.label_text || ANNOTATION_LABELS[ann.label] || ann.label)}</span>`
+        : `<span class="annotation-tag empty">未标注</span>`;
+      statusEl.innerHTML = `当前：${badge}`;
+    }
+    const metaEl = $(".annotation-meta", section);
+    if (metaEl) {
+      metaEl.textContent = ann
+        ? `第 ${Number(ann.revision) || 1} 次修订 · 更新于 ${fmtDateTime(ann.updated_at)}${ann.annotator ? ` · 标注人 ${ann.annotator}` : ""}`
+        : "尚未人工标注";
+    }
+    const clearBtn = $("#btnClearAnnotation");
+    if (ann && !clearBtn) {
+      const saveBtn = $("#btnSaveAnnotation");
+      if (saveBtn) {
+        saveBtn.insertAdjacentHTML("afterend", `<button class="btn ghost sm" type="button" id="btnClearAnnotation">${icon("trash")}清除标注</button>`);
+        const added = $("#btnClearAnnotation");
+        if (added) added.addEventListener("click", clearAnnotation);
+      }
+    } else if (!ann && clearBtn) {
+      clearBtn.remove();
+    }
+  }
+  async function saveAnnotation() {
+    const lead = state.currentLead;
+    if (!lead) return;
+    const leadId = lead.id;
+    const selected = document.querySelector('input[name="annotationLabel"]:checked');
+    if (!selected) { toast("请先选择一个六类人工标签", "error"); return; }
+    const button = $("#btnSaveAnnotation");
+    const body = { label: selected.value, note: $("#annotationNote").value, annotator: $("#annotationAnnotator").value.trim() };
+    const seq = nextAnnotationSeq(leadId);
+    const draftSeq = getAnnotationDraftSeq(leadId);
+    if (button) button.disabled = true;
+    try {
+      const data = await api(`/api/leads/${leadId}/annotation`, { method: "PUT", body });
+      // 同一线索按请求序号保护：若期间已有更新的保存或清除请求，丢弃迟到响应
+      if (!isLatestAnnotationSeq(leadId, seq)) return;
+      const saved = data.annotation || null;
+      state.annotationCommittedSeqByLead[annotationLeadKey(leadId)] = seq;
+      state.annotationLatestByLead[annotationLeadKey(leadId)] = saved;
+      // 只回写被保存的那条线索；若期间已切到别的线索，不覆盖当前抽屉；若草稿已修改，不覆盖草稿
+      syncAnnotationToState(leadId, saved);
+      syncAnnotationDrawerStatus(leadId, saved, getAnnotationDraftSeq(leadId) !== draftSeq);
+      await loadLeads(state.leads.page);
+      if (!isLatestAnnotationSeq(leadId, seq)) return;
+      await refreshSample();
+      if (!isLatestAnnotationSeq(leadId, seq)) return;
+      if (state.evaluation || state.view === "evaluation") loadEvaluation().catch(() => {});
+      toast(`已保存人工标注：${ANNOTATION_LABELS[saved.label] || saved.label}`);
+    } catch (error) {
+      if (isLatestAnnotationSeq(leadId, seq)) showError(error);
+    } finally {
+      if (isLatestAnnotationSeq(leadId, seq) && state.currentLead && Number(state.currentLead.id) === Number(leadId)) {
+        const b = $("#btnSaveAnnotation");
+        if (b) b.disabled = false;
+      }
+    }
+  }
+  async function clearAnnotation() {
+    const lead = state.currentLead;
+    if (!lead) return;
+    const leadId = lead.id;
+    confirmDialog({
+      title: "清除该条人工标注？",
+      message: `将清除「${esc(lead.nickname)}」的人工标签、备注与标注人，线索本身与自动评分不受影响。`,
+      confirmText: "清除标注", danger: true,
+      onConfirm: async () => {
+        const seq = nextAnnotationSeq(leadId);
+        const draftSeq = getAnnotationDraftSeq(leadId);
+        try {
+          await api(`/api/leads/${leadId}/annotation`, { method: "DELETE" });
+          if (!isLatestAnnotationSeq(leadId, seq)) return;
+          state.annotationCommittedSeqByLead[annotationLeadKey(leadId)] = seq;
+          state.annotationLatestByLead[annotationLeadKey(leadId)] = null;
+          syncAnnotationToState(leadId, null);
+          syncAnnotationDrawerStatus(leadId, null, getAnnotationDraftSeq(leadId) !== draftSeq);
+          await loadLeads(state.leads.page);
+          if (!isLatestAnnotationSeq(leadId, seq)) return;
+          await refreshSample();
+          if (!isLatestAnnotationSeq(leadId, seq)) return;
+          if (state.evaluation || state.view === "evaluation") loadEvaluation().catch(() => {});
+          toast("已清除人工标注");
+        } catch (error) {
+          if (isLatestAnnotationSeq(leadId, seq)) throw error;
+        }
+      },
+    });
   }
   async function openLead(leadId) {
+    const seq = ++state.openLeadSeq;
+    const committedSeq = getAnnotationCommittedSeq(leadId);
     try {
       state.manualContactOpen = false;
-      const data = await api(`/api/leads/${leadId}`);
+      const blind = state.blindMode;
+      const data = await api(`/api/leads/${leadId}${blind ? "?blind=1" : ""}`);
+      // 丢弃过期响应：已关闭抽屉、已打开另一条线索、或盲标模式已切换
+      if (seq !== state.openLeadSeq || blind !== state.blindMode) return;
+      const key = annotationLeadKey(leadId);
+      if (committedSeq !== getAnnotationCommittedSeq(leadId) && Object.prototype.hasOwnProperty.call(state.annotationLatestByLead, key)) {
+        data.lead.annotation = state.annotationLatestByLead[key];
+      }
       state.currentLead = data.lead;
       renderLeadDrawer(data.lead);
       openDrawer();
-    } catch (error) { showError(error); }
+    } catch (error) { if (seq === state.openLeadSeq) showError(error); }
   }
   async function saveFollow() {
     if (!state.currentLead) return;
+    const leadId = state.currentLead.id;
     const button = $("#btnSaveFollow");
     const status = $("#drawerStatus").value;
     const note = $("#drawerNote").value;
     const next_follow_at = $("#drawerNextFollow").value;
     button.disabled = true;
     try {
-      const data = await api(`/api/leads/${state.currentLead.id}`, { method: "PATCH", body: { status, note, next_follow_at } });
-      state.currentLead = data.lead;
+      const data = await api(`/api/leads/${leadId}${state.blindMode ? "?blind=1" : ""}`, { method: "PATCH", body: { status, note, next_follow_at } });
       const item = state.leads.items.find((lead) => lead.id === data.lead.id);
       if (item) { item.status = status; item.note = note; item.next_follow_at = data.lead.next_follow_at; }
-      renderLeadDrawer(data.lead);
+      // 只有仍停留在同一条线索时才刷新抽屉，避免把上一条的响应写到另一条上
+      if (state.currentLead && state.currentLead.id === data.lead.id) { state.currentLead = data.lead; renderLeadDrawer(data.lead); }
       if (state.leads.items.length) renderLeads();
-      await loadOverview();
+      if (!state.blindMode) await loadOverview();
       toast("跟进信息与记录已保存");
     } catch (error) { showError(error); } finally { button.disabled = false; }
   }
   async function saveManualContact() {
     if (!state.currentLead) return;
+    const leadId = state.currentLead.id;
     const button = $("#btnSaveManualContact");
     const manual_contact = {
       phones: $("#mcPhone").value.trim(),
@@ -718,31 +1204,44 @@
     };
     button.disabled = true;
     try {
-      const data = await api(`/api/leads/${state.currentLead.id}`, { method: "PATCH", body: { manual_contact } });
-      state.currentLead = data.lead;
-      state.manualContactOpen = false;
-      renderLeadDrawer(data.lead);
-      await Promise.all([loadLeads(state.leads.page), loadOverview()]);
+      const data = await api(`/api/leads/${leadId}${state.blindMode ? "?blind=1" : ""}`, { method: "PATCH", body: { manual_contact } });
+      if (state.currentLead && state.currentLead.id === leadId) {
+        state.currentLead = data.lead;
+        state.manualContactOpen = false;
+        renderLeadDrawer(data.lead);
+      }
+      if (state.blindMode) await loadLeads(state.leads.page);
+      else await Promise.all([loadLeads(state.leads.page), loadOverview()]);
       toast("补录联系方式已保存（重算评分时永久保留）");
     } catch (error) { showError(error); } finally { button.disabled = false; }
   }
   async function applyCreatorOverride(mode) {
     if (!state.currentLead) return;
+    const leadId = state.currentLead.id;
     const manual_creator = mode === "auto" ? null : (mode === "true");
     try {
-      const data = await api(`/api/leads/${state.currentLead.id}`, { method: "PATCH", body: { manual_creator } });
-      state.currentLead = data.lead;
-      renderLeadDrawer(data.lead);
-      await Promise.all([loadLeads(state.leads.page), loadOverview()]);
+      const data = await api(`/api/leads/${leadId}${state.blindMode ? "?blind=1" : ""}`, { method: "PATCH", body: { manual_creator } });
+      if (state.currentLead && state.currentLead.id === leadId) { state.currentLead = data.lead; renderLeadDrawer(data.lead); }
+      if (state.blindMode) await loadLeads(state.leads.page);
+      else await Promise.all([loadLeads(state.leads.page), loadOverview()]);
       toast(mode === "true" ? "已标为机构号并重算评分" : (mode === "false" ? "已取消机构号标记并重算评分" : "已恢复自动判定"));
     } catch (error) { showError(error); }
   }
   function deleteCurrentLead() {
     if (!state.currentLead) return;
     const lead = state.currentLead;
+    const leadId = lead.id;
     confirmDialog({
       title: "将线索移入回收站？", message: `将把「${esc(lead.nickname)}」移入回收站，可在回收站中随时恢复。`, confirmText: "移入回收站", danger: true,
-      onConfirm: async () => { await api(`/api/leads/${lead.id}`, { method: "DELETE" }); closeDrawer(); await Promise.all([loadOverview(), loadLeads(state.leads.page)]); toast("线索已移入回收站"); },
+      onConfirm: async () => {
+        await api(`/api/leads/${leadId}`, { method: "DELETE" });
+        if (state.currentLead && state.currentLead.id === leadId) closeDrawer();
+        if (state.blindMode) await loadLeads(state.leads.page);
+        else await Promise.all([loadOverview(), loadLeads(state.leads.page)]);
+        if (state.evaluation || state.view === "evaluation") loadEvaluation().catch(() => {});
+        refreshSample();
+        toast("线索已移入回收站");
+      },
     });
   }
   async function restoreLeadsFromUi(ids, closeAfter = false) {
@@ -1070,9 +1569,11 @@
         method: "POST",
         body: { include_unknown_active: includeUnknown },
       });
+      const annotatedProtected = Number(preview.annotated_protected_count || 0);
       if (!preview.count) {
         const notes = [];
-        if (preview.protected_count) notes.push(`已保护 ${preview.protected_count} 条有跟进/回访/备注/联系方式的线索`);
+        if (preview.protected_count) notes.push(`已保护 ${preview.protected_count} 条有跟进/回访/备注/联系方式或人工标注的线索`);
+        if (annotatedProtected) notes.push(`其中人工标注保护 ${annotatedProtected} 条`);
         if (preview.unknown_active_skipped_count) notes.push(`另有 ${preview.unknown_active_skipped_count} 条活跃时间未知线索默认受保护`);
         const suffix = notes.length ? `（${notes.join("；")}）` : "";
         toast(`当前没有超过 ${preview.keep_days} 天且符合清理条件的 C 类线索${suffix}`, "warn");
@@ -1086,8 +1587,9 @@
         + (preview.unknown_active_skipped_count ? `；另有 <b>${preview.unknown_active_skipped_count}</b> 条活跃时间未知线索默认受保护` : "");
       confirmDialog({
         title: `将 ${preview.count} 条过期低意向线索移入回收站？`,
-        message: `将把符合清理条件、无跟进历史/回访计划/备注/联系方式的 C 类真实线索移入回收站（共 ${preview.count} 条，可在回收站恢复）。<br>${basisLine}`
-          + (preview.protected_count ? `<br>已自动保护 <b>${preview.protected_count}</b> 条包含跟进历史、回访计划、备注或联系方式的线索。` : "")
+        message: `将把符合清理条件、无跟进历史/回访计划/备注/联系方式且无人工标注的 C 类真实线索移入回收站（共 ${preview.count} 条，可在回收站恢复）。<br>${basisLine}`
+          + (preview.protected_count ? `<br>已自动保护 <b>${preview.protected_count}</b> 条包含跟进历史、回访计划、备注、联系方式或人工标注的线索。` : "")
+          + (annotatedProtected ? `<br>其中因人工标注受保护 <b>${annotatedProtected}</b> 条。` : "")
           + (sampleText ? `<br><br><small>${sampleText}</small>` : ""),
         confirmText: "移入回收站",
         danger: true,
@@ -1096,9 +1598,13 @@
             method: "POST",
             body: { include_unknown_active: includeUnknown },
           });
-          toast(`已将 ${result.moved_to_trash ?? result.deleted} 条过期低意向线索移入回收站`);
-          await Promise.all([loadOverview(), loadKeywords()]);
+          const protectedNote = Number(result.annotated_protected_count || 0);
+          toast(`已将 ${result.moved_to_trash ?? result.deleted} 条过期低意向线索移入回收站` + (protectedNote ? `（人工标注保护 ${protectedNote} 条）` : ""));
+          if (state.blindMode) await loadKeywords(); else await Promise.all([loadOverview(), loadKeywords()]);
           fillSettingsForm();
+          await loadLeads(state.leads.page);
+          await refreshSample();
+          if (state.evaluation || state.view === "evaluation") loadEvaluation().catch(() => {});
         },
       });
     } catch (error) { showError(error); }
@@ -1209,7 +1715,7 @@
       if (state.filterDebounce) window.clearTimeout(state.filterDebounce);
       state.filterDebounce = window.setTimeout(() => { state.filters.q = $("#filterQuery").value.trim(); loadLeads(1).catch(showError); }, 320);
     });
-    [["filterGrade", "grade"], ["filterPersona", "persona"], ["filterNeed", "need_type"], ["filterYear", "year_tag"], ["filterStatus", "status"], ["filterMode", "data_mode"], ["filterContact", "has_contact"]].forEach(([id, key]) => {
+    [["filterGrade", "grade"], ["filterPersona", "persona"], ["filterNeed", "need_type"], ["filterYear", "year_tag"], ["filterStatus", "status"], ["filterMode", "data_mode"], ["filterContact", "has_contact"], ["filterAnnotation", "annotation"], ["filterAnnotationLabel", "annotation_label"]].forEach(([id, key]) => {
       $(`#${id}`).addEventListener("change", (event) => {
         state.filters[key] = event.target.value;
         state.quickView = "custom";
@@ -1369,6 +1875,20 @@
     $("#btnSeedDemo").addEventListener("click", () => seedDemoFromUi(true));
     $("#btnClearDemo").addEventListener("click", clearDemoFromUi);
 
+    // 人工标注评估与盲标
+    $("#toggleBlindMode").addEventListener("change", (event) => setBlindMode(event.target.checked));
+    $("#toggleBlindModeEval").addEventListener("change", (event) => setBlindMode(event.target.checked));
+    $("#btnRunSample").addEventListener("click", runSample);
+    $("#btnReviewA").addEventListener("click", () => goReviewLeads("A", "unannotated"));
+    $("#btnReviewUnannotated").addEventListener("click", () => goReviewLeads("", "unannotated"));
+    $("#view-evaluation").addEventListener("click", (event) => {
+      const openBtn = event.target.closest("[data-open-lead]");
+      if (openBtn) openLead(Number(openBtn.dataset.openLead));
+    });
+    ["#sampleGrade", "#sampleLimit", "#sampleOnlyUnannotated"].forEach((sel) => {
+      const node = $(sel); if (node) node.addEventListener("change", () => { state.sample = null; renderSample(); });
+    });
+
     document.addEventListener("click", async (event) => {
       const copyBtn = event.target.closest(".copy-cmd, [data-copy-text]");
       if (copyBtn) { const text = copyBtn.dataset.copy || copyBtn.dataset.copyText || ""; if (text) copyText(text); return; }
@@ -1396,7 +1916,11 @@
 
   async function init() {
     bindEvents();
-    try { await Promise.all([loadOverview(), loadSystem(), loadKeywords()]); syncFilterControls(); await loadLeads(1); syncTaskIpFilter(); } catch (error) { showError(error); }
+    try {
+      if (state.blindMode) await Promise.all([loadSystem(), loadKeywords()]);
+      else await Promise.all([loadOverview(), loadSystem(), loadKeywords()]);
+      syncFilterControls(); applyBlindMask(); await loadLeads(1); syncTaskIpFilter();
+    } catch (error) { showError(error); }
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
   else init();

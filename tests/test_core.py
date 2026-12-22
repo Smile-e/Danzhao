@@ -22,7 +22,7 @@ class CoreTests(unittest.TestCase):
         db.init_db()
         with db.session() as conn:
             conn.executescript(
-                "DELETE FROM evidences; DELETE FROM leads; DELETE FROM tasks; "
+                "DELETE FROM lead_annotations; DELETE FROM evidences; DELETE FROM leads; DELETE FROM tasks; "
                 "DELETE FROM keywords; DELETE FROM settings;"
             )
         db.init_db()

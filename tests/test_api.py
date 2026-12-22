@@ -41,7 +41,7 @@ class ApiTests(unittest.TestCase):
     def setUp(self) -> None:
         with db.session() as conn:
             conn.executescript(
-                "DELETE FROM evidences; DELETE FROM leads; DELETE FROM tasks; "
+                "DELETE FROM lead_annotations; DELETE FROM evidences; DELETE FROM leads; DELETE FROM tasks; "
                 "DELETE FROM keywords; DELETE FROM settings;"
             )
         db.init_db()

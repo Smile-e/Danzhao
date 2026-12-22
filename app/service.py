@@ -4,6 +4,7 @@ import csv
 import hashlib
 import io
 import json
+import random
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -61,6 +62,22 @@ TASK_STATUS_LABELS = {
 VALID_SORT_TYPES = ("0", "1", "2")
 VALID_PUBLISH_TIMES = ("0", "1", "7", "180")
 NEED_ORDER = [label for label, _ in NEED_PATTERNS] + ["意向表达", "其他"]
+
+# 人工标注六类（有序）。独立于自动评分，键名入库，展示用中文名。
+ANNOTATION_LABELS = {
+    "high_intent": "高意向",
+    "normal_consult": "普通咨询",
+    "invalid": "无效线索",
+    "peer_org": "同行机构",
+    "non_target": "非目标学生",
+    "unknown": "无法判断",
+}
+GRADES = ("A", "B", "C")
+# 盲标模式下从线索响应中移除的自动判定字段（防止人工标签被自动分级锚定）。
+BLIND_HIDDEN_FIELDS = (
+    "score", "grade", "signals", "advice", "scripts", "persona", "need_type",
+    "year_tag", "tags", "is_creator", "is_noise", "manual_creator", "summary_text",
+)
 
 
 class ServiceError(ValueError):
@@ -573,6 +590,112 @@ def ingest_records(
     return stats
 
 
+def _annotation_label_keys(value: Any) -> List[str]:
+    """把逗号分隔或多值的人工标签参数规整为合法键列表（去重保序）。"""
+    if not value:
+        return []
+    raw = value if isinstance(value, (list, tuple)) else str(value).split(",")
+    keys: List[str] = []
+    for item in raw:
+        key = str(item or "").strip().lower()
+        if key in ANNOTATION_LABELS and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def _serialize_annotation(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
+    if not row:
+        return None
+    item = dict(row)
+    key = str(item.get("label") or "")
+    item["label_key"] = key
+    item["label_text"] = ANNOTATION_LABELS.get(key, key)
+    item["revision"] = int(item.get("revision") or 1)
+    return item
+
+
+def _annotation_map(conn: sqlite3.Connection, lead_ids: List[int]) -> Dict[int, Dict[str, Any]]:
+    if not lead_ids:
+        return {}
+    placeholders = ",".join("?" for _ in lead_ids)
+    rows = conn.execute(
+        f"SELECT * FROM lead_annotations WHERE lead_id IN ({placeholders})", lead_ids
+    ).fetchall()
+    result: Dict[int, Dict[str, Any]] = {}
+    for row in rows:
+        item = _serialize_annotation(row)
+        if item:
+            result[int(row["lead_id"])] = item
+    return result
+
+
+def get_annotation(conn: sqlite3.Connection, lead_id: int) -> Optional[Dict[str, Any]]:
+    _require_lead(conn, lead_id)
+    row = conn.execute("SELECT * FROM lead_annotations WHERE lead_id = ?", (lead_id,)).fetchone()
+    return _serialize_annotation(row)
+
+
+def _require_lead(conn: sqlite3.Connection, lead_id: int) -> sqlite3.Row:
+    try:
+        normalized = int(lead_id)
+    except (TypeError, ValueError):
+        raise ServiceError("线索 ID 必须是整数")
+    row = conn.execute("SELECT id FROM leads WHERE id = ?", (normalized,)).fetchone()
+    if not row:
+        raise ServiceError("线索不存在")
+    return row
+
+
+def set_annotation(conn: sqlite3.Connection, lead_id: int, changes: Dict[str, Any]) -> Dict[str, Any]:
+    """新增或修改人工标注。只写 lead_annotations，不触碰 leads/评分。"""
+    if not isinstance(changes, dict):
+        raise ServiceError("标注内容格式错误")
+    _require_lead(conn, lead_id)
+    lead_id = int(lead_id)
+    existing = conn.execute("SELECT * FROM lead_annotations WHERE lead_id = ?", (lead_id,)).fetchone()
+    label = changes.get("label")
+    if label is None and existing is not None:
+        label = existing["label"]
+    label = str(label or "").strip()
+    if label not in ANNOTATION_LABELS:
+        raise ServiceError("人工标签无效，必须是六类之一")
+    note = _clean_text(changes.get("note"), 1000) if "note" in changes else (existing["note"] if existing else "")
+    annotator = (
+        _clean_text(changes.get("annotator"), 60)
+        if "annotator" in changes
+        else (existing["annotator"] if existing else "")
+    )
+    now = _now()
+    if existing is None:
+        conn.execute(
+            "INSERT INTO lead_annotations (lead_id, label, note, annotator, created_at, updated_at, revision) "
+            "VALUES (?, ?, ?, ?, ?, ?, 1)",
+            (lead_id, label, note, annotator, now, now),
+        )
+    else:
+        conn.execute(
+            "UPDATE lead_annotations SET label = ?, note = ?, annotator = ?, updated_at = ?, revision = revision + 1 "
+            "WHERE lead_id = ?",
+            (label, note, annotator, now, lead_id),
+        )
+    row = conn.execute("SELECT * FROM lead_annotations WHERE lead_id = ?", (lead_id,)).fetchone()
+    return _serialize_annotation(row) or {}
+
+
+def delete_annotation(conn: sqlite3.Connection, lead_id: int) -> bool:
+    """清除人工标注（幂等）。返回是否确有删除。"""
+    _require_lead(conn, lead_id)
+    cursor = conn.execute("DELETE FROM lead_annotations WHERE lead_id = ?", (int(lead_id),))
+    return cursor.rowcount > 0
+
+
+def _strip_blind_fields(item: Dict[str, Any]) -> Dict[str, Any]:
+    for key in BLIND_HIDDEN_FIELDS:
+        item.pop(key, None)
+    item["blind"] = True
+    return item
+
+
 def _truthy(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -606,7 +729,21 @@ def _lead_filters(
     hide_creator: Optional[Any] = None,
     due_follow: Optional[Any] = None,
     deleted: Optional[Any] = None,
+    annotation: Optional[str] = None,
+    annotation_label: Optional[str] = None,
+    blind: Optional[Any] = None,
 ) -> Tuple[str, List[Any]]:
+    if _truthy(blind):
+        # 盲标模式：自动分级、评分、画像、目标年份、噪音/创作者过滤均不参与筛选，
+        # 防止通过收窄/排除条件反推自动等级或画像。
+        grade = None
+        min_score = None
+        max_score = None
+        persona = None
+        need_type = None
+        year_tag = None
+        hide_noise = None
+        hide_creator = None
     clauses: List[str] = ["1 = 1"]
     params: List[Any] = []
     if _truthy(deleted):
@@ -677,6 +814,18 @@ def _lead_filters(
             "AND l.status NOT IN ('converted', 'invalid'))"
         )
         params.append(_local_today_str())
+    annotation = str(annotation or "").strip().lower()
+    if annotation == "annotated":
+        clauses.append("EXISTS (SELECT 1 FROM lead_annotations a WHERE a.lead_id = l.id)")
+    elif annotation == "unannotated":
+        clauses.append("NOT EXISTS (SELECT 1 FROM lead_annotations a WHERE a.lead_id = l.id)")
+    label_keys = _annotation_label_keys(annotation_label)
+    if label_keys:
+        clauses.append(
+            "EXISTS (SELECT 1 FROM lead_annotations a WHERE a.lead_id = l.id AND a.label IN ("
+            + ",".join("?" for _ in label_keys) + "))"
+        )
+        params.extend(label_keys)
     return " AND ".join(clauses), params
 
 
@@ -736,14 +885,19 @@ def list_leads(
     sort: str = "score",
     page: int = 1,
     page_size: int = 20,
+    annotation: Optional[str] = None,
+    annotation_label: Optional[str] = None,
+    blind: Optional[Any] = None,
 ) -> Dict[str, Any]:
     settings = db.get_settings(conn)
+    is_blind = _truthy(blind)
     where, params = _lead_filters(
         query=query, grade=grade, status=status, region=region, keyword=keyword,
         has_contact=has_contact, data_mode=data_mode, min_score=min_score,
         persona=persona, need_type=need_type, year_tag=year_tag,
         hide_noise=hide_noise, hide_creator=hide_creator, due_follow=due_follow,
-        deleted=deleted,
+        deleted=deleted, annotation=annotation, annotation_label=annotation_label,
+        blind=is_blind,
         ip_province=(
             str(settings.get("province") or "湖南")
             if settings.get("only_target_province", True) else None
@@ -763,6 +917,9 @@ def list_leads(
         if _truthy(deleted)
         else "l.score DESC, CASE WHEN l.last_active_at = '' THEN 1 ELSE 0 END ASC, l.last_active_at DESC, l.last_collected_at DESC",
     )
+    if is_blind:
+        # 盲标下排序不得按自动评分/等级隐含泄露分级：统一改为按采集时间倒序。
+        order = "l.last_collected_at DESC, l.id DESC"
     page = max(1, int(page))
     page_size = min(100, max(1, int(page_size)))
     total = conn.execute(f"SELECT COUNT(*) AS c FROM leads l WHERE {where}", params).fetchone()["c"]
@@ -774,16 +931,23 @@ def list_leads(
         f"FROM leads l WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
         params + [page_size, (page - 1) * page_size],
     ).fetchall()
+    items = [_serialize_lead(row) for row in rows]
+    annotations = _annotation_map(conn, [int(item["id"]) for item in items])
+    for item in items:
+        item["annotation"] = annotations.get(int(item["id"]))
+        if is_blind:
+            _strip_blind_fields(item)
     return {
-        "items": [_serialize_lead(row) for row in rows],
+        "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
         "pages": max(1, (total + page_size - 1) // page_size),
+        "blind": is_blind,
     }
 
 
-def get_lead(conn: sqlite3.Connection, lead_id: int) -> Dict[str, Any]:
+def get_lead(conn: sqlite3.Connection, lead_id: int, blind: Optional[Any] = None) -> Dict[str, Any]:
     row = conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
     if not row:
         raise ServiceError("线索不存在")
@@ -804,6 +968,10 @@ def get_lead(conn: sqlite3.Connection, lead_id: int) -> Dict[str, Any]:
     ).fetchall()
     item["follow_logs"] = [dict(log_row) for log_row in logs]
     item["scripts"] = generate_scripts(item, item["evidences"], settings)
+    annotation = conn.execute("SELECT * FROM lead_annotations WHERE lead_id = ?", (lead_id,)).fetchone()
+    item["annotation"] = _serialize_annotation(annotation)
+    if _truthy(blind):
+        _strip_blind_fields(item)
     return item
 
 
@@ -1047,7 +1215,10 @@ def cleanup_expired_leads(
     """按 keep_days 将过期低意向真实线索移入回收站。
     默认禁止将真实活跃时间未知（last_active_at=''）的线索认定为长期未活跃；
     仅当显式开启 include_unknown_active=True 时，才补充按最近采集时间清理未知活跃时间线索。
-    严格保护：有跟进历史、有回访计划（含未来回访）、有备注、有联系方式或非 C 类/已跟进线索。
+    严格保护：有跟进历史、有回访计划（含未来回访）、有备注、有联系方式、存在人工标注，
+    或非 C 类/已跟进线索。人工标注（无论标签为何、是否带备注）默认禁止被过期清理；
+    预览（dry_run）与执行共用同一套条件，保证两者口径一致。
+    手动移入回收站、恢复与彻底删除不在此限制内（彻底删除时标注级联删除）。
     """
     settings = db.get_settings(conn)
     keep_days = max(1, int(settings.get("keep_days", 90)))
@@ -1061,6 +1232,7 @@ def cleanup_expired_leads(
         "AND has_contact = 0 "
         "AND next_follow_at = '' "
         "AND NOT EXISTS (SELECT 1 FROM follow_logs fl WHERE fl.lead_id = leads.id)"
+        " AND NOT EXISTS (SELECT 1 FROM lead_annotations la WHERE la.lead_id = leads.id)"
     )
     active_time_cond = "(last_active_at != '' AND last_active_at < ?)"
     collected_time_cond = "(last_active_at = '' AND COALESCE(NULLIF(last_collected_at, ''), NULLIF(last_seen, '')) IS NOT NULL AND COALESCE(NULLIF(last_collected_at, ''), NULLIF(last_seen, '')) < ?)"
@@ -1084,6 +1256,14 @@ def cleanup_expired_leads(
         "ORDER BY COALESCE(NULLIF(last_active_at, ''), NULLIF(last_collected_at, ''), last_seen) ASC",
         time_params,
     ).fetchall()
+    # 过期集合内因存在人工标注而受保护的条数（已计入 protected_count 分项）
+    annotated_protected_count = int(
+        conn.execute(
+            f"SELECT COUNT(*) AS c FROM leads WHERE {expired_c_where} "
+            "AND EXISTS (SELECT 1 FROM lead_annotations la WHERE la.lead_id = leads.id)",
+            time_params,
+        ).fetchone()["c"]
+    )
 
     by_active_time_count = sum(1 for r in eligible_rows if str(r["last_active_at"] or "") != "")
     by_collected_time_count = len(eligible_rows) - by_active_time_count
@@ -1122,6 +1302,7 @@ def cleanup_expired_leads(
         return {
             "count": count,
             "protected_count": protected_count,
+            "annotated_protected_count": annotated_protected_count,
             "include_unknown_active": include_unknown,
             "by_active_time_count": by_active_time_count,
             "by_collected_time_count": by_collected_time_count,
@@ -1137,6 +1318,7 @@ def cleanup_expired_leads(
         "deleted": moved,
         "moved_to_trash": moved,
         "protected_count": protected_count,
+        "annotated_protected_count": annotated_protected_count,
         "include_unknown_active": include_unknown,
         "by_active_time_count": by_active_time_count,
         "by_collected_time_count": by_collected_time_count,
@@ -1159,6 +1341,7 @@ def _export_rows(conn: sqlite3.Connection, filters: Dict[str, Any]):
         persona=filters.get("persona"), need_type=filters.get("need_type"), year_tag=filters.get("year_tag"),
         hide_noise=filters.get("hide_noise"), hide_creator=filters.get("hide_creator"),
         due_follow=filters.get("due_follow"),
+        annotation=filters.get("annotation"), annotation_label=filters.get("annotation_label"),
         ip_province=(
             str(settings.get("province") or "湖南")
             if settings.get("only_target_province", True) else None
@@ -1900,6 +2083,244 @@ def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
         "settings": settings,
         "ip_scope": {"only_target_province": only_ip, "province": province, "excluded_region": excluded_region},
         "meta": {"provinces": PROVINCES, "today": _local_today_str()},
+    }
+
+
+def annotation_evaluation(conn: sqlite3.Connection, blind: Optional[Any] = None) -> Dict[str, Any]:
+    """人工标注进度与自动分级评估。
+
+    口径：
+    - 范围：未删除 + 当前省份范围（only_target_province 生效时仅目标省）+ 仅真实数据（data_mode='real'）；
+      演示数据单独隔离，不纳入评估（与随机抽样范围一致）。
+    - 标注进度：已标注 = 存在人工标注（含“无法判断”）；未标注 = 无人工标注。覆盖率 = 已标注 / 评估范围总数。
+    - 有效标注数 = 已标注 - 无法判断（即“可判断标注数”）。
+    - 高意向精确率 = 该自动等级中人工标为“高意向”的条数 / 该等级有效标注数；未标注与“无法判断”均不进分母；
+      有效标注数为 0 时返回 None（前端显示“—”）。
+    - 误判（误报）：自动 A 且人工明确判为误判（普通咨询/无效线索/同行机构/非目标学生）的条数；
+      “无法判断”单列（unknown_total，仅自动 A 类），不计入误判总数。
+    - 漏判（漏报）：自动 B/C 但人工明确标为“高意向”的条数，按 B、C 分层给出；“无法判断”不计入漏判。
+    - 盲标：不返回总数、自动分级分布、误判与漏判统计，仅返回范围、标签分布与标注进度。
+    """
+    settings = db.get_settings(conn)
+    province = str(settings.get("province") or "湖南")
+    only_ip = bool(settings.get("only_target_province", True))
+    prov_sql, scope_params = _province_scope_sql(settings, "l")
+    # 演示数据单独隔离：评估只统计真实线索
+    scope = f"l.deleted_at = '' AND l.data_mode = 'real' AND {prov_sql}"
+    rows = conn.execute(
+        "SELECT l.grade AS grade, a.label AS label, COUNT(*) AS c "
+        "FROM leads l LEFT JOIN lead_annotations a ON a.lead_id = l.id "
+        f"WHERE {scope} GROUP BY l.grade, a.label",
+        scope_params,
+    ).fetchall()
+
+    def blank() -> Dict[str, Any]:
+        return {
+            "total": 0,
+            "annotated": 0,
+            "unannotated": 0,
+            "valid_annotated": 0,
+            "labels": {key: 0 for key in ANNOTATION_LABELS},
+            "high_intent": 0,
+            "high_intent_rate": None,
+            "coverage": 0.0,
+        }
+
+    grades = {g: blank() for g in GRADES}
+    for row in rows:
+        grade = str(row["grade"] or "")
+        label = row["label"]
+        count = int(row["c"] or 0)
+        if grade not in grades:
+            continue
+        bucket = grades[grade]
+        bucket["total"] += count
+        if label:
+            bucket["annotated"] += count
+            if label in bucket["labels"]:
+                bucket["labels"][label] += count
+        else:
+            bucket["unannotated"] += count
+
+    overall = blank()
+    for grade in GRADES:
+        bucket = grades[grade]
+        for key in ("total", "annotated", "unannotated"):
+            overall[key] += bucket[key]
+        for key in ANNOTATION_LABELS:
+            overall["labels"][key] += bucket["labels"][key]
+    for bucket in list(grades.values()) + [overall]:
+        annotated = bucket["annotated"]
+        unknown = bucket["labels"]["unknown"]
+        valid_annotated = max(0, annotated - unknown)
+        bucket["high_intent"] = bucket["labels"]["high_intent"]
+        bucket["valid_annotated"] = valid_annotated
+        # 高意向精确率：分母只含“可判断”的有效标注（已标注 − 无法判断）
+        bucket["high_intent_rate"] = round(bucket["high_intent"] / valid_annotated, 4) if valid_annotated else None
+        bucket["coverage"] = round(annotated / bucket["total"], 4) if bucket["total"] else 0.0
+
+    # 误判只统计人工明确判为误判的四类；“无法判断”单列，不计入误判总数
+    explicit_false_positive_keys = ("normal_consult", "invalid", "peer_org", "non_target")
+    false_positive = {
+        "A": sum(grades["A"]["labels"][key] for key in explicit_false_positive_keys)
+    }
+    missed = grades["B"]["labels"]["high_intent"] + grades["C"]["labels"]["high_intent"]
+    # 误判明细：自动 A 且人工明确判为误判，按人工标签分布拆分（不含“无法判断”）。
+    false_positive_labels = {
+        key: grades["A"]["labels"][key] for key in explicit_false_positive_keys
+    }
+    missed_labels = {
+        "B": grades["B"]["labels"]["high_intent"],
+        "C": grades["C"]["labels"]["high_intent"],
+    }
+    is_blind = _truthy(blind)
+    result: Dict[str, Any] = {
+        "scope": {
+            "province": province,
+            "only_target_province": only_ip,
+            "deleted_excluded": True,
+            "data_mode": "real",
+            "excluded_demo": True,
+            "description": (
+                f"{province}省范围未删除真实线索（演示数据单独隔离，不纳入评估）"
+                if only_ip else "全部省份未删除真实线索（演示数据单独隔离，不纳入评估）"
+            ),
+        },
+        "total": overall["total"],
+        "annotated": overall["annotated"],
+        "unannotated": overall["unannotated"],
+        "valid_annotated": overall["valid_annotated"],
+        "coverage": overall["coverage"],
+        "high_intent": overall["high_intent"],
+        "high_intent_rate": overall["high_intent_rate"],
+        "labels": overall["labels"],
+        "grades": grades,
+        "overall": overall,
+        "misjudged": {
+            "false_positive_total": false_positive["A"],
+            "false_positive_labels": false_positive_labels,
+            "missed_total": missed,
+            "missed_labels": missed_labels,
+            # 仅自动 A 类中人工“无法判断”的条数（与误判卡片同一口径）；B/C 的无法判断不计入
+            "unknown_total": grades["A"]["labels"]["unknown"],
+            "definition": {
+                "high_intent_rate": "该自动等级中人工标为高意向的条数 ÷ 该等级有效标注数（已标注 − 无法判断；未标注与无法判断不进分母）",
+                "coverage": "该自动等级已标注条数 ÷ 该等级总数",
+                "false_positive": "自动 A 但人工明确判为误判（普通咨询/无效线索/同行机构/非目标学生）；无法判断单列，不计入误判总数",
+                "missed": "自动 B/C 但人工明确标为高意向；无法判断不计入漏判",
+            },
+        },
+        "label_options": [{"key": k, "label": v} for k, v in ANNOTATION_LABELS.items()],
+        "blind": is_blind,
+    }
+    if is_blind:
+        # 盲标下不返回自动分级分布与误判统计，避免通过评估页反推自动等级。
+        result = {
+            "scope": result["scope"],
+            "blind": True,
+            "label_options": result["label_options"],
+            "annotated": overall["annotated"],
+            "unannotated": overall["unannotated"],
+            "labels": overall["labels"],
+        }
+    return result
+
+
+def sample_annotations(
+    conn: sqlite3.Connection,
+    grade: Optional[str] = None,
+    limit: int = 10,
+    seed: Optional[Any] = None,
+    only_unannotated: Optional[Any] = None,
+    blind: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """分层随机抽样：在指定自动等级内按可复现随机顺序各取 limit 条。
+
+    - grade 仅允许 B/C（A 类走“优先复核”固定入口），默认 B,C。
+    - 同一 seed 下结果可复现；每层独立取前 limit 条，不重复、不超出该层数量。
+    - only_unannotated 为真时只从未标注线索中抽。
+    - 范围：未删除 + 当前省份范围 + 仅真实数据（data_mode='real'）；演示数据单独隔离，不参与抽样。
+    - blind 为真时：忽略传入的 grade，始终混合 B/C 两层；items 去掉自动评分/分级/画像字段；
+      合并各层样本后统一打乱；layers 恒为单条汇总元信息，不返回等级、总体数量与 ids
+      （即使样本为空也同样处理，避免从空样本反推分层信息）。
+    """
+    settings = db.get_settings(conn)
+    is_blind = _truthy(blind)
+    if is_blind:
+        # 盲标禁止单独抽 B 或 C：无论请求什么层级，都混合 B/C 两层
+        grades = ["B", "C"]
+    else:
+        grades = [g.strip().upper() for g in str(grade or "B,C").split(",") if g.strip()]
+        grades = [g for g in dict.fromkeys(grades) if g in ("B", "C")]
+        if not grades:
+            grades = ["B", "C"]
+    try:
+        per_layer = max(1, min(100, int(limit)))
+    except (TypeError, ValueError):
+        per_layer = 10
+    raw_seed = seed
+    if raw_seed in (None, ""):
+        raw_seed = _now()
+    seed_text = str(raw_seed)
+    prov_sql, scope_params = _province_scope_sql(settings, "l")
+    # 演示数据单独隔离：抽样只取真实线索，与评估范围一致
+    scope = f"l.deleted_at = '' AND l.data_mode = 'real' AND {prov_sql}"
+    layers: List[Dict[str, Any]] = []
+    sampled_ids: List[int] = []
+    for g in grades:
+        rows = conn.execute(
+            f"SELECT l.id FROM leads l WHERE {scope} AND l.grade = ? ORDER BY l.id ASC",
+            scope_params + [g],
+        ).fetchall()
+        ids = [int(row["id"]) for row in rows]
+        if _truthy(only_unannotated) and ids:
+            placeholders = ",".join("?" for _ in ids)
+            annotated = {
+                int(r["lead_id"]) for r in conn.execute(
+                    f"SELECT lead_id FROM lead_annotations WHERE lead_id IN ({placeholders})", ids
+                ).fetchall()
+            }
+            ids = [i for i in ids if i not in annotated]
+        rng = random.Random(f"{seed_text}:{g}")
+        pool = list(ids)
+        rng.shuffle(pool)
+        picked = pool[:per_layer]
+        sampled_ids.extend(picked)
+        layers.append({"grade": g, "population": len(ids), "requested": per_layer, "sampled": len(picked), "ids": picked})
+    if is_blind:
+        # 盲标下不暴露各层等级、总体数量与分层顺序：合并后统一打乱，分层元信息只保留样本总数。
+        # 空样本也必须走同一结构，否则 layers 里的 grade/population 会泄露分层信息。
+        if sampled_ids:
+            random.Random(f"{seed_text}:all").shuffle(sampled_ids)
+        layers = [{"grade": "", "population": None, "requested": per_layer, "sampled": len(sampled_ids)}]
+    annotations = _annotation_map(conn, sampled_ids)
+    items: List[Dict[str, Any]] = []
+    if sampled_ids:
+        placeholders = ",".join("?" for _ in sampled_ids)
+        rows = conn.execute(
+            "SELECT l.*, "
+            "(SELECT COUNT(*) FROM evidences e WHERE e.lead_id = l.id) AS evidence_count, "
+            "(SELECT e.text FROM evidences e WHERE e.lead_id = l.id ORDER BY e.captured_at DESC, e.id DESC LIMIT 1) AS latest_text, "
+            "(SELECT e.video_url FROM evidences e WHERE e.lead_id = l.id ORDER BY e.captured_at DESC, e.id DESC LIMIT 1) AS latest_video_url "
+            f"FROM leads l WHERE l.id IN ({placeholders})",
+            sampled_ids,
+        ).fetchall()
+        by_id = {int(row["id"]): _serialize_lead(row) for row in rows}
+        for lead_id in sampled_ids:
+            item = by_id.get(lead_id)
+            if not item:
+                continue
+            item["annotation"] = annotations.get(lead_id)
+            if is_blind:
+                _strip_blind_fields(item)
+            items.append(item)
+    return {
+        "seed": seed_text,
+        "limit": per_layer,
+        "only_unannotated": _truthy(only_unannotated),
+        "layers": layers,
+        "items": items,
+        "blind": is_blind,
     }
 
 

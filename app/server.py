@@ -426,6 +426,44 @@ class RadarHandler(BaseHTTPRequestHandler):
             with db.session() as conn:
                 self._json({"ok": True, **service.list_leads(conn, **filters)})
             return
+        match = re.fullmatch(r"/api/leads/(\d+)/annotation", path)
+        if match:
+            lead_id = int(match.group(1))
+            if method == "GET":
+                with db.session() as conn:
+                    self._json({"ok": True, "annotation": service.get_annotation(conn, lead_id)})
+                return
+            if method in ("PUT", "PATCH"):
+                with db.session() as conn:
+                    annotation = service.set_annotation(conn, lead_id, payload)
+                self._json({"ok": True, "annotation": annotation})
+                return
+            if method == "DELETE":
+                with db.session() as conn:
+                    deleted = service.delete_annotation(conn, lead_id)
+                self._json({"ok": True, "deleted": deleted})
+                return
+        if method == "GET" and path == "/api/annotations/evaluation":
+            with db.session() as conn:
+                self._json({"ok": True, **service.annotation_evaluation(conn, blind=query.get("blind"))})
+            return
+        if method in ("GET", "POST") and path == "/api/annotations/sample":
+            source: Dict[str, Any] = dict(query) if method == "GET" else payload
+            grade = source.get("grade")
+            limit = source.get("limit", 10)
+            if isinstance(limit, str) and limit.strip() == "":
+                limit = 10
+            try:
+                limit = int(limit)
+            except (TypeError, ValueError):
+                raise service.ServiceError("参数 limit 必须是整数")
+            with db.session() as conn:
+                result = service.sample_annotations(
+                    conn, grade=grade, limit=limit, seed=source.get("seed"),
+                    only_unannotated=source.get("only_unannotated"), blind=source.get("blind"),
+                )
+            self._json({"ok": True, **result})
+            return
         match = re.fullmatch(r"/api/leads/(\d+)/restore", path)
         if match and method == "POST":
             lead_id = int(match.group(1))
@@ -438,11 +476,13 @@ class RadarHandler(BaseHTTPRequestHandler):
             lead_id = int(match.group(1))
             if method == "GET":
                 with db.session() as conn:
-                    self._json({"ok": True, "lead": service.get_lead(conn, lead_id)})
+                    self._json({"ok": True, "lead": service.get_lead(conn, lead_id, blind=query.get("blind"))})
                 return
             if method == "PATCH":
                 with db.session() as conn:
                     lead = service.update_lead(conn, lead_id, payload)
+                    if query.get("blind") in ("1", "true"):
+                        lead = service.get_lead(conn, lead_id, blind=True)
                 self._json({"ok": True, "lead": lead})
                 return
             if method == "DELETE":
@@ -643,6 +683,7 @@ class RadarHandler(BaseHTTPRequestHandler):
         self._error("接口不存在", HTTPStatus.NOT_FOUND)
 
     def _lead_query(self, query: Dict[str, str], for_export: bool = False) -> Dict[str, Any]:
+        blind_mode = query.get("blind") in ("1", "true")
         has_contact = query.get("has_contact")
         if has_contact not in ("1", "0"):
             has_contact = None
@@ -660,7 +701,8 @@ class RadarHandler(BaseHTTPRequestHandler):
             "keyword": query.get("keyword") or None,
             "has_contact": has_contact,
             "data_mode": data_mode,
-            "min_score": self._int_param(query, "min_score"),
+            # 盲标下不解析自动评分筛选（即便传入非法值也忽略，不因被禁用的筛选报错）
+            "min_score": None if blind_mode else self._int_param(query, "min_score"),
             "persona": query.get("persona") or None,
             "need_type": query.get("need_type") or None,
             "year_tag": query.get("year_tag") or None,
@@ -668,13 +710,24 @@ class RadarHandler(BaseHTTPRequestHandler):
             "hide_creator": query.get("hide_creator") if query.get("hide_creator") in ("1", "true") else None,
             "due_follow": query.get("due_follow") if query.get("due_follow") in ("1", "true") else None,
             "deleted": query.get("deleted") if query.get("deleted") in ("1", "true") else None,
+            "annotation": query.get("annotation") if query.get("annotation") in ("annotated", "unannotated") else None,
+            "annotation_label": (
+                ",".join(keys) if (keys := service._annotation_label_keys(query.get("annotation_label"))) else None
+            ),
         }
+        if blind_mode:
+            # 盲标下自动分级/评分/画像相关筛选一律忽略（列表与导出同样生效），
+            # 防止通过收窄条件反推自动等级；人工标注、关键词、状态等非自动分级筛选保留。
+            for key in ("grade", "min_score", "max_score", "persona", "need_type", "year_tag", "hide_noise", "hide_creator"):
+                if key in filters:
+                    filters[key] = None
         if not for_export:
             allowed_sorts = ("score", "last_seen", "last_active", "last_collected", "created_at", "next_follow", "deleted_at")
             filters.update({
                 "sort": query.get("sort") if query.get("sort") in allowed_sorts else "score",
                 "page": self._int_param(query, "page", 1) or 1,
                 "page_size": self._int_param(query, "page_size", 20) or 20,
+                "blind": query.get("blind") if query.get("blind") in ("1", "true") else None,
             })
         return filters
 
