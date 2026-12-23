@@ -577,18 +577,6 @@ export const ScoringView: React.FC<ScoringViewProps> = ({ blindMode, onScoringAp
             <Select
               size="small"
               allowClear
-              placeholder="数据范围"
-              value={cmpDataMode || undefined}
-              onChange={(v) => setCmpDataMode(v || '')}
-              style={{ width: 110 }}
-              options={[
-                { value: 'real', label: '仅真实数据' },
-                { value: 'demo', label: '仅演示数据' },
-              ]}
-            />
-            <Select
-              size="small"
-              allowClear
               placeholder="等级变化"
               value={cmpChangeType || undefined}
               onChange={(v) => setCmpChangeType(v || '')}

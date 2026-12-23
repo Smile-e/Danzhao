@@ -339,8 +339,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <div className="space-y-4">
         <div className="bg-white rounded-xl border border-[#e4eaf3] shadow-sm p-5 space-y-3">
           <h3 className="m-0 text-[15px] font-bold text-navy-900">数据管理与全库备份</h3>
-          <p className="m-0 text-[12.5px] text-slate-500">
-            当前在库 {overview?.kpis?.total ?? 0} 条线索（真实 {overview?.kpis?.real ?? 0} · 演示 {overview?.kpis?.demo ?? 0} · 回收站 {overview?.kpis?.trash_count ?? 0}）。全库备份导出不改动“未导出/已导出”状态。
+          <p className="m-0 text-[12.5px] text-gray-500">
+            当前在库 {overview?.kpis?.total ?? 0} 条线索（回收站 {overview?.kpis?.trash_count ?? 0} 条）。全库备份导出不改动“未导出/已导出”状态。
           </p>
           <div className="space-y-2 pt-1">
             <Button block type="primary" icon={<Download className="w-4 h-4" />} loading={busyAction === 'export_xlsx'} onClick={() => handleBackupExport('xlsx')}>
@@ -355,23 +355,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <Button block icon={<Trash2 className="w-4 h-4" />} loading={busyAction === 'cleanup'} onClick={handleCleanupExpired}>
               清理过期低意向线索
             </Button>
-            <Checkbox checked={includeUnknownCleanup} onChange={(e) => setIncludeUnknownCleanup(e.target.checked)} className="text-[12px] text-slate-500">
+            <Checkbox checked={includeUnknownCleanup} onChange={(e) => setIncludeUnknownCleanup(e.target.checked)} className="text-[12px] text-gray-500">
               包含“活跃时间未知”的线索（按采集时间）
             </Checkbox>
             <Divider className="!my-2" />
-            <Button block icon={<RefreshCw className="w-4 h-4" />} loading={busyAction === 'seed'} onClick={() => handleSimplePost('/api/demo/seed', '已载入演示数据', 'seed')}>
-              重新载入演示数据
-            </Button>
             <Popconfirm title="确认永久清空回收站？" onConfirm={() => handleSimplePost('/api/leads/trash/empty', '已清空回收站', 'empty_trash')}>
               <Button block danger icon={<Trash2 className="w-4 h-4" />} loading={busyAction === 'empty_trash'}>
                 清空回收站中的线索
               </Button>
             </Popconfirm>
-            <Popconfirm title="确认清空所有演示数据？真实线索不受影响" onConfirm={() => handleSimplePost('/api/demo/clear', '已清空演示数据', 'clear_demo')}>
-              <Button block danger icon={<RotateCcw className="w-4 h-4" />} loading={busyAction === 'clear_demo'}>
-                清空演示数据
-              </Button>
-            </Popconfirm>
+            {(overview?.kpis?.demo || 0) > 0 && (
+              <Popconfirm title="确认清空历史演示数据？真实线索不受影响" onConfirm={() => handleSimplePost('/api/demo/clear', '已清空历史演示数据', 'clear_demo')}>
+                <Button block danger icon={<RotateCcw className="w-4 h-4" />} loading={busyAction === 'clear_demo'}>
+                  清空历史演示数据 ({overview?.kpis?.demo})
+                </Button>
+              </Popconfirm>
+            )}
           </div>
         </div>
 

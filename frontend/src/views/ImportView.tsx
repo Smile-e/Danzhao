@@ -32,7 +32,6 @@ const EXAMPLE_JSON = JSON.stringify(
 
 export const ImportView: React.FC<ImportViewProps> = ({ onImportDone }) => {
   const [rawText, setRawText] = useState('');
-  const [dataMode, setDataMode] = useState<'real' | 'demo'>('real');
   const [importing, setImporting] = useState(false);
   const [result, setResult] = useState<any>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -69,7 +68,7 @@ export const ImportView: React.FC<ImportViewProps> = ({ onImportDone }) => {
     try {
       const res = await api('/api/import', {
         method: 'POST',
-        body: JSON.stringify({ records: parsed.records, data_mode: dataMode }),
+        body: JSON.stringify({ records: parsed.records, data_mode: 'real' }),
       });
       setResult(res);
       message.success(`导入完成：新增 ${res.new_leads ?? 0} 条，更新 ${res.updated_leads ?? 0} 条`);
@@ -116,23 +115,12 @@ export const ImportView: React.FC<ImportViewProps> = ({ onImportDone }) => {
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 text-[12.5px]">
-            <span className="text-slate-500">数据标记：</span>
-            <Select
-              size="small"
-              value={dataMode}
-              onChange={setDataMode}
-              style={{ width: 110 }}
-              options={[
-                { value: 'real', label: '真实数据' },
-                { value: 'demo', label: '演示数据' },
-              ]}
-            />
             {parsed.records.length > 0 ? (
               <Tag color="blue" className="!m-0 tabular-nums">已解析 {parsed.records.length} 条记录</Tag>
             ) : parsed.error ? (
               <span className="text-red-600">{parsed.error}</span>
             ) : (
-              <span className="text-slate-400">等待输入</span>
+              <span className="text-gray-400">等待输入</span>
             )}
           </div>
           <Button

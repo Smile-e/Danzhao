@@ -63,7 +63,6 @@ interface LeadsViewProps {
   onToggleCleanMode: (on: boolean) => void;
   onReloadAll: (opts?: { refreshEval?: boolean; refreshSample?: boolean }) => void;
   onNavigateView: (view: 'tasks' | 'import') => void;
-  onSeedDemo: () => void;
 }
 
 function avatarTone(): string {
@@ -86,7 +85,6 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
   onToggleCleanMode,
   onReloadAll,
   onNavigateView,
-  onSeedDemo,
 }) => {
   const [showAdv, setShowAdv] = useState(false);
   const [selectedRowKeys, setSelectedRowKeys] = useState<number[]>([]);
@@ -146,7 +144,6 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
       'persona',
       'need_type',
       'year_tag',
-      'data_mode',
       'has_contact',
       'annotation',
       'annotation_label',
@@ -589,7 +586,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
             {kpis?.total ?? 0}
           </div>
           <div className="mt-2 text-[12px] text-gray-400 tabular-nums">
-            真实 {kpis?.real ?? 0} · 演示 {kpis?.demo ?? 0}
+            有效在库 {kpis?.real ?? kpis?.total ?? 0} 条
             {overview?.ip_scope?.only_target_province && (kpis?.excluded_region || 0) > 0
               ? ` · 已滤外省 ${kpis?.excluded_region}`
               : ''}
@@ -910,18 +907,6 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
             <Select
               allowClear
               size="small"
-              placeholder="数据来源"
-              value={filters.data_mode || undefined}
-              onChange={(v) => onChangeFilters({ data_mode: v || '' })}
-              style={{ width: 104 }}
-              options={[
-                { value: 'real', label: '真实数据' },
-                { value: 'demo', label: '演示数据' },
-              ]}
-            />
-            <Select
-              allowClear
-              size="small"
               placeholder="联系方式"
               value={filters.has_contact || undefined}
               onChange={(v) => onChangeFilters({ has_contact: v || '' })}
@@ -1097,11 +1082,10 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
           locale={{
             emptyText: (
               <div className="py-10 text-center space-y-3">
-                <div className="text-[15px] font-semibold text-navy-900">还没有符合条件的线索</div>
-                <div className="text-[13px] text-slate-500">调整筛选条件，或载入演示数据体验完整流程，也可以直接发起真实采集。</div>
+                <div className="text-[15px] font-semibold text-gray-900">还没有符合条件的线索</div>
+                <div className="text-[13px] text-gray-500">调整筛选条件，或前往「采集任务」发起一次新的抖音采集。</div>
                 <Space>
                   <Button onClick={() => onReplaceFilters(defaultFilters(cleanMode))}>清空筛选</Button>
-                  <Button onClick={onSeedDemo}>载入演示数据</Button>
                   <Button type="primary" onClick={() => onNavigateView('tasks')}>新建采集</Button>
                   <Button onClick={() => onNavigateView('import')}>导入数据</Button>
                 </Space>

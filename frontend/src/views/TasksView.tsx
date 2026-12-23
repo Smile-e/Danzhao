@@ -71,7 +71,6 @@ export const TasksView: React.FC<TasksViewProps> = ({
   const province = settings?.province || '湖南';
 
   const [taskName, setTaskName] = useState('');
-  const [mode, setMode] = useState<'demo' | 'real'>('real');
   const [selectedKeywords, setSelectedKeywords] = useState<string[]>([]);
   const [extraInput, setExtraInput] = useState('');
   const [extraKeywords, setExtraKeywords] = useState<string[]>([]);
@@ -243,7 +242,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
     try {
       const payload: Record<string, any> = {
         name: taskName.trim() || undefined,
-        mode,
+        mode: 'real',
         keywords: allKeywords,
         target_videos: targetUrls,
         target_video_label: targetVideoLabel.trim() || '定向视频',
@@ -345,58 +344,17 @@ export const TasksView: React.FC<TasksViewProps> = ({
         </div>
 
         <div className="p-5 space-y-5">
-          {/* Row 1: Name & Mode */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <div className="text-[12.5px] font-medium text-slate-700 mb-1.5">
-                任务名称 <span className="text-slate-400 font-normal">（选填，留空自动生成）</span>
-              </div>
-              <Input
-                value={taskName}
-                onChange={(e) => setTaskName(e.target.value)}
-                maxLength={80}
-                placeholder="例如：12 月湖南单招精准线索扫描…"
-              />
+          {/* Row 1: Task Name */}
+          <div>
+            <div className="text-[12.5px] font-medium text-gray-700 mb-1.5">
+              任务名称 <span className="text-gray-400 font-normal">（选填，留空自动按时间生成）</span>
             </div>
-            <div>
-              <div className="text-[12.5px] font-medium text-slate-700 mb-1.5">采集模式</div>
-              <div className="grid grid-cols-2 gap-2.5">
-                {[
-                  {
-                    key: 'real' as const,
-                    title: '真实采集',
-                    desc: '调用本机 Chrome 抓取抖音评论',
-                    icon: <Radar className="w-4 h-4" />,
-                  },
-                  {
-                    key: 'demo' as const,
-                    title: '演示采集',
-                    desc: '使用内置合成数据体验流程',
-                    icon: <PlayCircle className="w-4 h-4" />,
-                  },
-                ].map((opt) => {
-                  const active = mode === opt.key;
-                  return (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      onClick={() => setMode(opt.key)}
-                      className={`flex items-center gap-2.5 px-3 py-2 rounded-lg border text-left transition cursor-pointer ${
-                        active
-                          ? 'bg-[#eff5fd] border-navy-600 text-navy-900 shadow-sm'
-                          : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
-                      }`}
-                    >
-                      <span className={active ? 'text-navy-600' : 'text-slate-400'}>{opt.icon}</span>
-                      <div className="min-w-0">
-                        <div className="text-[13px] font-semibold leading-tight">{opt.title}</div>
-                        <div className="text-[11px] text-slate-500 truncate mt-0.5">{opt.desc}</div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            <Input
+              value={taskName}
+              onChange={(e) => setTaskName(e.target.value)}
+              maxLength={80}
+              placeholder="例如：12 月湖南单招精准线索扫描…"
+            />
           </div>
 
           {/* Row 2: Keyword Picker */}
@@ -731,9 +689,9 @@ export const TasksView: React.FC<TasksViewProps> = ({
                       <Tag color={statusColor} className="!m-0">
                         {task.status_label || task.status}
                       </Tag>
-                      <Tag color={task.mode === 'real' ? 'blue' : 'default'} className="!m-0">
-                        {task.mode === 'real' ? '真实采集' : '演示模式'}
-                      </Tag>
+                      {task.mode === 'demo' && (
+                        <Tag className="!m-0">历史演示</Tag>
+                      )}
                     </div>
                     <div className="mt-1 text-[12px] text-slate-500 tabular-nums">
                       #{task.id} · 创建 {fmtDateTime(task.created_at)}

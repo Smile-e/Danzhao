@@ -251,16 +251,6 @@ export const AppShell: React.FC = () => {
     setView('leads');
   };
 
-  const handleSeedDemo = async () => {
-    try {
-      await api('/api/demo/seed', { method: 'POST' });
-      message.success('演示数据已载入');
-      handleReloadAll();
-    } catch (err: any) {
-      message.error(err?.message || '载入演示数据失败');
-    }
-  };
-
   const handleClearDemo = async () => {
     try {
       await api('/api/demo/clear', { method: 'POST' });
@@ -480,7 +470,6 @@ export const AppShell: React.FC = () => {
               onToggleCleanMode={handleToggleCleanMode}
               onReloadAll={handleReloadAll}
               onNavigateView={(v) => setView(v)}
-              onSeedDemo={handleSeedDemo}
             />
           )}
 
