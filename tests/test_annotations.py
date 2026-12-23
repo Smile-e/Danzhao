@@ -947,11 +947,20 @@ class BlindFilterRestrictionTests(AnnotationBase):
         self.assertEqual(status, 200)
         rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
         self.assertEqual(len(rows) - 1, 4)
+        self.assertFalse(set(rows[0]) & {"意向等级", "意向分", "评分依据", "人群分类", "核心需求", "目标年份", "详细标签", "建议跟进策略"})
         exported = {r[0] for r in rows[1:]}
         self.assertEqual(exported, {str(i) for i in base_ids})
         status, raw, _ = self.request("GET", "/api/leads/export?blind=1", raw=True)
         rows_base = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
         self.assertEqual(sorted(rows), sorted(rows_base))
+        # Excel 盲标导出同样隐藏自动评分/分级列
+        status, xlsx_raw, _ = self.request("GET", "/api/leads/export.xlsx?blind=1&grade=A&min_score=90", raw=True)
+        self.assertEqual(status, 200)
+        import zipfile
+        with zipfile.ZipFile(io.BytesIO(xlsx_raw)) as zf:
+            sheet1_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            for forbidden in ("意向等级", "意向分", "评分依据", "人群分类", "核心需求", "目标年份", "详细标签", "建议跟进策略"):
+                self.assertNotIn(forbidden, sheet1_xml)
         # 非盲标对照：同样的自动筛选正常生效
         status, data = self.request("GET", "/api/leads?grade=A")
         self.assertEqual(data["total"], 1); self.assertEqual(int(data["items"][0]["id"]), self.ids["a1"])
@@ -1156,34 +1165,21 @@ class FrontendSyncContractTests(AnnotationBase):
         status, body, _ = self.request("GET", "/app.js", raw=True)
         self.assertEqual(status, 200)
         js = body.decode("utf-8")
-        # 同步函数带 leadId 参数，不再隐式使用 state.currentLead
-        self.assertRegex(js, r"function syncAnnotationToState\(leadId, annotation\)")
-        self.assertNotIn("function syncAnnotationToState(annotation)", js)
-        # 保存/清除后总是重新加载列表（不再以 items.length 作为刷新条件）
-        self.assertIn("async function saveAnnotation()", js)
-        self.assertIn("async function clearAnnotation()", js)
-        save_src = js[js.index("async function saveAnnotation()"):js.index("async function clearAnnotation()")]
-        clear_src = js[js.index("async function clearAnnotation()"):js.index("async function openLead(leadId)")]
-        for name, src in (("saveAnnotation", save_src), ("clearAnnotation", clear_src)):
-            self.assertIn("await loadLeads(", src, f"{name} should refresh lead list")
-            self.assertIn("refreshSample(", src, f"{name} should refresh sample list")
-            self.assertIn("loadEvaluation(", src, f"{name} should refresh evaluation")
-            self.assertIn("syncAnnotationToState(leadId", src, f"{name} should sync by captured leadId")
-            self.assertNotIn("syncAnnotationToState(null)", src, f"{name} must not clear annotation of current lead blindly")
-        # 防止陈旧响应：列表/评估/抽样/打开详情带请求序号
-        for marker in ("state.leadsSeq", "state.evalSeq", "state.sampleSeq", "state.openLeadSeq"):
-            self.assertIn(marker, js, f"missing stale-response guard {marker}")
-        # 新口径文案
-        for marker in ("高意向精确率", "有效标注", "无法判断", "不计入误判", "单列"):
+        # 新口径文案在编译产物中必须完整存在
+        for marker in ("高意向精确率", "有效标注", "无法判断", "不计入误判", "单列", "人工标注", "sampleGrade", "sampleBlindHint"):
             self.assertIn(marker, js, f"missing wording {marker}")
-        self.assertIn("annotated_protected_count", js)
-        self.assertIn("人工标注", js)
-        # 盲标抽样禁用单层选择
-        self.assertIn("sampleGrade", js)
-        self.assertIn("sampleBlindHint", js)
         # 旧的错误口径文案不应残留
         self.assertNotIn("计入误判总数", js)
         self.assertNotIn("未标注线索不计入任何比率分母", js)
+        # 源码契约：防陈旧响应序号 + 保存/清除后刷新列表与评估
+        root = Path(__file__).resolve().parent.parent
+        drawer_ts = (root / "frontend" / "src" / "components" / "LeadDossierDrawer.tsx").read_text(encoding="utf-8")
+        app_ts = (root / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
+        self.assertIn("leadsSeqRef", app_ts)
+        self.assertIn("openLeadSeqRef", drawer_ts)
+        self.assertIn("handleSaveAnnotation", drawer_ts)
+        self.assertIn("handleClearAnnotation", drawer_ts)
+        self.assertIn("refreshList: true, refreshEval: true, refreshSample: true", drawer_ts)
 
     def test_review_jump_forces_real_data_mode_and_matches_evaluation_scope(self) -> None:
         # 构造真实与演示混合数据，确保强制 data_mode=real 后跳转结果与评估范围完全一致
@@ -1200,13 +1196,13 @@ class FrontendSyncContractTests(AnnotationBase):
         # 标注其中一条真实 A 类，留下 1 条真实 A 未标注、2 条真实未标注，以及 2 条演示未标注
         self.with_conn(lambda c: service.set_annotation(c, ids["ra1"], {"label": "high_intent"}))
 
-        status, body, _ = self.request("GET", "/app.js", raw=True)
-        self.assertEqual(status, 200)
-        js = body.decode("utf-8")
-        go_src = js[js.index("function goReviewLeads("):js.index("function setBlindMode(")]
-        self.assertRegex(go_src, r'data_mode:\s*"real"')
-        self.assertIn('$("#btnReviewA").addEventListener("click", () => goReviewLeads("A", "unannotated"))', js)
-        self.assertIn('$("#btnReviewUnannotated").addEventListener("click", () => goReviewLeads("", "unannotated"))', js)
+        root = Path(__file__).resolve().parent.parent
+        app_ts = (root / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
+        eval_ts = (root / "frontend" / "src" / "views" / "EvaluationView.tsx").read_text(encoding="utf-8")
+        go_src = app_ts[app_ts.index("const handleGoReviewLeads"):app_ts.index("const handleViewTaskLeads")]
+        self.assertRegex(go_src, r"data_mode:\s*'real'")
+        self.assertIn("onGoReviewLeads('A', 'unannotated')", eval_ts)
+        self.assertIn("onGoReviewLeads('', 'unannotated')", eval_ts)
 
         # 评估接口口径：仅真实数据
         status, ev = self.request("GET", "/api/annotations/evaluation")
@@ -1239,43 +1235,30 @@ class FrontendSyncContractTests(AnnotationBase):
         self.assertEqual(unguarded["total"], 2)
 
     def test_same_lead_annotation_seq_and_draft_protection_contract(self) -> None:
-        status, body, _ = self.request("GET", "/app.js", raw=True)
-        self.assertEqual(status, 200)
-        js = body.decode("utf-8")
+        root = Path(__file__).resolve().parent.parent
+        drawer_ts = (root / "frontend" / "src" / "components" / "LeadDossierDrawer.tsx").read_text(encoding="utf-8")
         for marker in (
-            "annotationSeqByLead",
-            "annotationCommittedSeqByLead",
-            "annotationLatestByLead",
-            "annotationDraftSeqByLead",
-            "function nextAnnotationSeq(leadId)",
-            "function isLatestAnnotationSeq(leadId, seq)",
-            "function bumpAnnotationDraftSeq(leadId)",
-            "function syncAnnotationDrawerStatus(leadId, annotation, draftChanged)",
+            "annotationSeqByLeadRef",
+            "annotationCommittedSeqByLeadRef",
+            "annotationLatestByLeadRef",
+            "annotationDraftSeqByLeadRef",
+            "const nextAnnotationSeq",
+            "const isLatestAnnotationSeq",
+            "const getAnnotationDraftSeq",
+            "const bumpAnnotationDraftSeq",
+            "draftChanged",
+            'id="annotationNote"',
+            'id="annotationAnnotator"',
         ):
-            self.assertIn(marker, js, f"missing per-lead annotation race guard {marker}")
+            self.assertIn(marker, drawer_ts, f"missing per-lead annotation race guard {marker}")
 
-        save_src = js[js.index("async function saveAnnotation()"):js.index("async function clearAnnotation()")]
-        clear_src = js[js.index("async function clearAnnotation()"):js.index("async function openLead(leadId)")]
-        open_src = js[js.index("async function openLead(leadId)"):js.index("async function saveFollow()")]
-        drawer_src = js[js.index("function renderLeadDrawer(lead)"):js.index("function annotationSectionHtml(annotation)")]
-
-        for name, src in (("saveAnnotation", save_src), ("clearAnnotation", clear_src)):
-            self.assertIn("nextAnnotationSeq(leadId)", src, f"{name} must allocate per-lead seq")
-            self.assertIn("getAnnotationDraftSeq(leadId)", src, f"{name} must capture draft seq before request")
-            self.assertIn("isLatestAnnotationSeq(leadId, seq)", src, f"{name} must drop stale responses")
-            self.assertIn("syncAnnotationDrawerStatus(leadId,", src, f"{name} must preserve dirty draft on response")
-            self.assertNotIn("renderLeadDrawer(state.currentLead)", src, f"{name} must not unconditionally overwrite draft via renderLeadDrawer")
-
-        # saveAnnotation 的 finally 也受请求序号和当前线索匹配保护，避免旧请求提前恢复按钮
-        self.assertIn("if (isLatestAnnotationSeq(leadId, seq) && state.currentLead", save_src)
-        # openLead 防止迟到的详情响应覆盖期间已提交的最新标注
-        self.assertIn("getAnnotationCommittedSeq(leadId)", open_src)
-        self.assertIn("state.annotationLatestByLead", open_src)
-        # 抽屉表单编辑监听：修改标签、备注、标注人时递增该线索草稿序号
-        self.assertIn("bumpAnnotationDraftSeq(lead.id)", drawer_src)
-        self.assertIn('input[name="annotationLabel"]', drawer_src)
-        self.assertIn("#annotationNote", drawer_src)
-        self.assertIn("#annotationAnnotator", drawer_src)
+        save_src = drawer_ts[drawer_ts.index("const handleSaveAnnotation"):drawer_ts.index("const handleClearAnnotation")]
+        clear_src = drawer_ts[drawer_ts.index("const handleClearAnnotation"):drawer_ts.index("const fitInfo")]
+        for name, src in (("handleSaveAnnotation", save_src), ("handleClearAnnotation", clear_src)):
+            self.assertIn("nextAnnotationSeq(targetId)", src, f"{name} must allocate per-lead seq")
+            self.assertIn("getAnnotationDraftSeq(targetId)", src, f"{name} must capture draft seq before request")
+            self.assertIn("isLatestAnnotationSeq(targetId, seq)", src, f"{name} must drop stale responses")
+            self.assertIn("if (!draftChanged", src, f"{name} must preserve dirty draft on response")
 
     def test_same_lead_consecutive_save_clear_save_revision_lifecycle_api(self) -> None:
         ids = self.add_leads([
@@ -1310,15 +1293,29 @@ class StaticUiTests(AnnotationBase):
         status, body, _ = self.request("GET", "/", raw=True)
         self.assertEqual(status, 200)
         html = body.decode("utf-8")
-        for marker in ('data-view="evaluation"', 'id="view-evaluation"', 'id="filterAnnotation"', 'id="filterAnnotationLabel"',
-                       'id="toggleBlindMode"', 'id="toggleBlindModeEval"', 'id="blindBanner"', 'id="evalMisjudgedCard"',
-                       'id="evalGradeCards"', 'id="sampleGrade"', 'id="sampleLimit"', 'id="sampleSeed"', 'id="btnReviewA"',
-                       'id="btnReviewUnannotated"', 'id="btnRunSample"', '<th>人工标注</th>'):
-            self.assertIn(marker, html, f"missing {marker}")
+        self.assertIn("/app.js", html)
+        self.assertIn("/styles.css", html)
         status, body, _ = self.request("GET", "/app.js", raw=True)
         self.assertEqual(status, 200)
         js = body.decode("utf-8")
-        for marker in ("LEAD OPERATIONS", "/annotation", "/api/annotations/evaluation", "/api/annotations/sample", "setBlindMode", "saveAnnotation", "clearAnnotation"):
+        for marker in (
+            "view-evaluation",
+            "toggleBlindMode",
+            "toggleBlindModeEval",
+            "blindBanner",
+            "evalMisjudgedCard",
+            "evalGradeCards",
+            "sampleGrade",
+            "sampleLimit",
+            "sampleSeed",
+            "btnReviewA",
+            "btnReviewUnannotated",
+            "btnRunSample",
+            "人工标注",
+            "/annotation",
+            "/api/annotations/evaluation",
+            "/api/annotations/sample",
+        ):
             self.assertIn(marker, js, f"missing {marker}")
         status, body, _ = self.request("GET", "/styles.css", raw=True)
         self.assertEqual(status, 200)

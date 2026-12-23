@@ -1,4 +1,4 @@
-# WorkBuddy 辅助部署提示词（Windows 10/11 x64 · v1.3.2-win）
+# WorkBuddy 辅助部署提示词（Windows 10/11 x64 · v1.4.0）
 
 把本交付压缩包完整解压后（建议解压到 `D:\单招线索雷达` 或桌面目录，支持中文路径与空格），将下方虚线内的提示词**完整复制发送给 WorkBuddy**，即可协助完成环境校验、启动与排错。
 
@@ -7,7 +7,7 @@
 ## 一、首次部署与启动提示词（直接复制发给 WorkBuddy）
 
 ```text
-请帮我在当前 Windows 10/11（64位）电脑上部署并启动本地工具「单招线索雷达」（版本 v1.3.2-win）。
+请帮我在当前 Windows 10/11（64位）电脑上部署并启动本地工具「单招线索雷达」（版本 v1.4.0）。
 
 项目已解压到本地目录（请先确认当前工作目录，或让我告诉你解压路径，例如 D:\单招线索雷达）。
 
@@ -22,7 +22,7 @@
 2. 执行首次初始化与严格环境校验：
    `runtime\python\python.exe -X utf8 scripts\win_helper.py setup`
    核对输出中全部必检项均为 `[OK]`：
-   - Python 3.11.x 内置离线环境正常（控制台版本 v1.3.2-win）
+   - Python 3.11.x 内置离线环境正常（控制台版本 v1.4.0）
    - Playwright、greenlet、node.exe、cli.js 实际可执行性校验通过
    - 本机已检测到 Google Chrome 或 Microsoft Edge（若均未检测到，请提示我安装 Google Chrome）
    - SQLite 数据库 `data\radar.db` 完整性为 `ok`，线索数为 `0`，默认评分为 `v3-legacy`
@@ -37,7 +37,7 @@
 ## 二、遇到故障时的排错提示词（直接复制发给 WorkBuddy）
 
 ```text
-我本地的「单招线索雷达」（Windows 版 v1.3.2-win）遇到问题，请先不要删除 `data\radar.db` 或 `data\chrome-profile\`，帮我按顺序排查：
+我本地的「单招线索雷达」（Windows 版 v1.4.0）遇到问题，请先不要删除 `data\radar.db` 或 `data\chrome-profile\`，帮我按顺序排查：
 1. 运行 `runtime\python\python.exe -X utf8 scripts\win_helper.py doctor` 查看全部环境检查项（重点关注 [FAIL] 项）。
 2. 查看 `data\logs\server.log` 最后 50 行（如有任务报错，也查看最新的 `data\logs\task-*.log` 或 `data\logs\login.log`）。
 3. 对照项目目录下的 `常见错误排查.md`，定位具体原因并给出安全的修复方案。

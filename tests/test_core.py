@@ -215,7 +215,7 @@ class CoreTests(unittest.TestCase):
                                 for item in service.get_lead(conn, row["id"])["evidences"]))
             csv_text = service.export_leads_csv(conn)
             rows = list(csv.reader(io.StringIO(csv_text.lstrip("\ufeff"))))
-            self.assertEqual(rows[0][0], "线索ID")
+            self.assertEqual(rows[0][:4], ["意向等级", "昵称", "抖音号", "主页链接"])
             self.assertEqual(len(rows), 41)
             self.assertIn("演示数据", rows[-1])
             deleted = service.delete_demo_data(conn)
@@ -996,7 +996,178 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(cleaned_opt_in["moved_to_trash"], 1)
             self.assertEqual(service.list_leads(conn)["total"], 0)
 
+    def test_enhanced_bot_noise_and_agency_filtering(self) -> None:
+        settings = db.default_settings()
+        # 1) 纯艾特、数字+客套、纯夸赞、重复字符、Unicode表情 → 全部判为水评/人机
+        noise_samples = [
+            "@wyi",
+            "@电热壶 [玫瑰]",
+            "888谢谢老师",
+            "888老师我想要",
+            "老师讲的真的好",
+            "杨老师，你好呀",
+            "我是天才",
+            "单招",
+            "啊啊啊啊",
+            "👍👍",
+        ]
+        for text in noise_samples:
+            res = score_lead([{"text": text, "author_region": "湖南", "nickname": "路人同学"}], settings)
+            self.assertTrue(res["is_noise"], f"应判为水评/人机: {text}")
+            self.assertEqual(res["grade"], "C", text)
 
+        # 2) 人机水军托 / 假学生软广话术 → 直接判为噪音并封顶 C
+        shill_samples = [
+            "现在这种机构挺多的。我还是报过的朋友给我推荐的机构。可以不需要去学校上课就能拿到全日制毕业证。本来还不相信的。没想到真可以。学信网自己能查到",
+            "我就是初中学历，后来找的机构报考的全日制大专，不到校可以用",
+            "感谢学长 去年听了学长的成功上岸湖汽[钱]",
+            "挂读省事，还是全日制",
+        ]
+        for text in shill_samples:
+            res = score_lead([{"text": text, "author_region": "湖南", "nickname": "看似学生"}], settings)
+            self.assertTrue(res["is_noise"], f"应判为人机水军托: {text}")
+            self.assertIn("疑似人机/水军托", res["tags"])
+            self.assertEqual(res["grade"], "C")
+
+        # 3) 机构/招生宣传/拉群账号（无论昵称还是评论内容）→ 自动标记 is_creator=True
+        for nick in ("学历提升 证书报考", "湖南石化酥酥同学🅥", "某单招招办官号"):
+            self.assertTrue(service.looks_like_creator(nick), nick)
+        for student_nick in ("合成考生", "27备考中", "真实学生"):
+            self.assertFalse(service.looks_like_creator(student_nick), student_nick)
+        for text in (
+            "[群聊] 石油化工酥酥27届单招资料分享👗",
+            "学弟学妹们 欢迎报考某职业学院呀 四人间上床下桌 无校园跑",
+            "点我头像免费领27单招真题",
+        ):
+            res = score_lead([{"text": text, "author_region": "湖南", "nickname": "小王"}], settings)
+            self.assertTrue(res["is_creator"], f"营销/拉群评论应自动标为机构号: {text}")
+            self.assertEqual(res["grade"], "C")
+
+        # 4) 真实考生零误杀（不得误判为人机或机构号）
+        student_samples = [
+            "888老师求备考资料",
+            "老师，我246长沙卫生可以吗",
+            "239可以上湖南机电吗",
+            "A类，湖南石油化工职业技术学院，学考253",
+            "27单招求考纲",
+            "请问27届中专生想找靠谱机构报班怎么选",
+            "单招需要去学校现场考试吗",
+        ]
+        for text in student_samples:
+            res = score_lead([{"text": text, "author_region": "湖南", "nickname": "真实学生"}], settings)
+            self.assertFalse(res["is_noise"], f"不应误杀真实学生为水评: {text}")
+            self.assertFalse(res["is_creator"], f"不应误杀真实学生为机构号: {text}")
+
+        # 5) 入库与 hide_noise / hide_creator 联合过滤 + 人工取消机构号覆写仍优先
+        with db.session() as conn:
+            t = service.create_task(conn, {"name": "净化测试批次", "mode": "real", "keywords": ["湖南单招"]})
+            service.update_task(conn, t["id"], status="completed", finished=True)
+            service.ingest_records(conn, [
+                {"text": "老师，我246长沙卫生可以吗", "nickname": "真人考生", "author_id": "clean_u1", "author_region": "湖南", "keyword": "湖南单招", "video_id": "cv1"},
+                {"text": "888谢谢老师", "nickname": "客套水军", "author_id": "clean_u2", "author_region": "湖南", "keyword": "湖南单招", "video_id": "cv1"},
+                {"text": "[群聊] 27届单招资料分享👗", "nickname": "隐蔽引流号", "author_id": "clean_u3", "author_region": "湖南", "keyword": "湖南单招", "video_id": "cv1"},
+                {"text": "不用去学校上课就能拿全日制毕业证，学信网自己能查到", "nickname": "软广托", "author_id": "clean_u4", "author_region": "湖南", "keyword": "湖南单招", "video_id": "cv1"},
+            ], task_id=t["id"])
+            clean_list = service.list_leads(conn, task_id=t["id"], hide_noise="1", hide_creator="1")
+            self.assertEqual([i["nickname"] for i in clean_list["items"]], ["真人考生"])
+            task_info = service.get_task(conn, t["id"])
+            self.assertEqual(task_info["batch_counts"]["new_leads"], 4)
+            self.assertEqual(task_info["batch_counts"]["clean_new_leads"], 1)
+            self.assertEqual(task_info["batch_counts"]["filtered_noise_new"], 3)
+
+    def test_school_fit_matching_for_zhuzhou_tech(self) -> None:
+        settings = db.default_settings()
+        # 1) 本校直接咨询（评论提及本校 & 本校视频下咨询）
+        direct_comment = score_lead(
+            [{"text": "请问株洲科技职业学院2027单招学费和宿舍怎么样", "author_region": "湖南", "nickname": "小周"}],
+            settings,
+        )
+        self.assertEqual(direct_comment["school_fit"], "direct")
+        self.assertEqual(direct_comment["school_fit_label"], "本校直询")
+        self.assertIn("株洲科技职业学院", direct_comment["mentioned_colleges"])
+
+        direct_video = score_lead(
+            [{
+                "text": "请问宿舍是几人间有空调吗",
+                "video_title": "株洲科技职业学院2027单招校园环境实拍",
+                "author_region": "湖南",
+                "nickname": "小李",
+            }],
+            settings,
+        )
+        self.assertEqual(direct_video["school_fit"], "direct")
+
+        # 2) 本校高匹配（5大优势专业群 / 低分保底 / 株洲长株潭本地）
+        major_hit = score_lead(
+            [{"text": "27届想学轨道交通或者无人机专业，湖南单招怎么报", "author_region": "湖南", "nickname": "小张"}],
+            settings,
+        )
+        self.assertEqual(major_hit["school_fit"], "high")
+        self.assertIn("轨道交通", major_hit["matched_majors"])
+        self.assertIn("低空经济与无人机", major_hit["matched_majors"])
+
+        backup_hit = score_lead(
+            [{"text": "学考180分怕滑档，湖南民办大专有什么推荐保底的", "author_region": "湖南", "nickname": "小刘"}],
+            settings,
+        )
+        self.assertEqual(backup_hit["school_fit"], "high")
+        self.assertFalse(backup_hit["rejects_private"])
+
+        local_hit = score_lead(
+            [{"text": "株洲有什么单招学校环境好一点", "author_region": "湖南", "nickname": "小王"}],
+            settings,
+        )
+        self.assertEqual(local_hit["school_fit"], "high")
+
+        non_edu_city = score_lead(
+            [{"text": "为株洲二中争光，为株洲争光，恭喜别人家的孩子", "author_region": "湖南", "nickname": "围观群众"}],
+            settings,
+        )
+        self.assertEqual(non_edu_city["school_fit"], "general")
+
+        # 3) 同城/同专业竞品公办校溢出
+        overflow_hit = score_lead(
+            [{"text": "湖南铁道单招分数线大概多少，难考吗", "author_region": "湖南", "nickname": "小陈"}],
+            settings,
+        )
+        self.assertEqual(overflow_hit["school_fit"], "overflow")
+
+        # 4) 排斥民办 / 本校未设专业 → 标为慎跟 (mismatch)
+        reject_private = score_lead(
+            [{"text": "我只考公办，绝对不去民办学校", "author_region": "湖南", "nickname": "小赵"}],
+            settings,
+        )
+        self.assertEqual(reject_private["school_fit"], "mismatch")
+        self.assertTrue(reject_private["rejects_private"])
+
+        excluded_major = score_lead(
+            [{"text": "请问湖南单招口腔医学和临床医学有哪些学校", "author_region": "湖南", "nickname": "小孙"}],
+            settings,
+        )
+        self.assertEqual(excluded_major["school_fit"], "mismatch")
+
+        # 5) 人机水军托/同行机构即使提及本校也不得误归入本校直询或高匹配
+        bot_direct = score_lead(
+            [{
+                "text": "不用去学校上课就能拿株洲科技职业学院全日制毕业证，学信网自己能查到",
+                "author_region": "湖南",
+                "nickname": "假学生",
+            }],
+            settings,
+        )
+        self.assertTrue(bot_direct["is_noise"])
+        self.assertEqual(bot_direct["school_fit"], "general")
+
+        agency_direct = score_lead(
+            [{
+                "text": "欢迎报考株洲科技职业学院，私信我领资料",
+                "author_region": "湖南",
+                "nickname": "单招招生老师",
+            }],
+            settings,
+        )
+        self.assertTrue(agency_direct["is_creator"])
+        self.assertEqual(agency_direct["school_fit"], "general")
 
 
 if __name__ == "__main__":

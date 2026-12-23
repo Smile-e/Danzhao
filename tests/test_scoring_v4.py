@@ -722,18 +722,23 @@ class ScoringV4ApiAndVersionTests(unittest.TestCase):
         status, body, _ = self.request("GET", "/", raw=True)
         self.assertEqual(status, 200)
         html = body.decode("utf-8")
+        self.assertIn("/app.js", html)
+        self.assertIn("/styles.css", html)
+
+        status, body, _ = self.request("GET", "/app.js", raw=True)
+        self.assertEqual(status, 200)
+        js = body.decode("utf-8")
         for marker in (
-            'data-view="scoring"',
-            'id="view-scoring"',
-            'id="scoringConfigForm"',
-            'id="scoringVersionList"',
-            'id="btnRollbackLegacy"',
-            'id="btnRunSandbox"',
-            'id="scoringSummary"',
-            'id="scoringCompareList"',
-            'id="scoringBlindBanner"',
+            "view-scoring",
+            "scoringConfigForm",
+            "scoringVersionList",
+            "btnRollbackLegacy",
+            "btnRunSandbox",
+            "scoringSummary",
+            "scoringCompareList",
+            "scoringBlindBanner",
         ):
-            self.assertIn(marker, html, f"missing {marker}")
+            self.assertIn(marker, js, f"missing {marker}")
 
         status, body, _ = self.request("GET", "/styles.css", raw=True)
         self.assertEqual(status, 200)
@@ -741,6 +746,161 @@ class ScoringV4ApiAndVersionTests(unittest.TestCase):
         self.assertEqual(css.count("{"), css.count("}"))
         for marker in (".grade-S", ".scoring-top-grid", ".matrix-table", ".dim-bars"):
             self.assertIn(marker, css)
+
+    def test_school_mode_scoring_and_apply_to_lead_pool(self) -> None:
+        settings = db.default_settings()
+        school_cfg = scoring_v4.school_v4_config()
+
+        # 1) 本校直询 + 专业/分数 → S 级且命中本校直询 +25
+        direct_res = scoring_v4.score_lead_v4(
+            [ev("2027株洲科技职业学院无人机专业分数线多少，我中专平时210分能上吗？")],
+            settings,
+            v4_config=school_cfg,
+            version_code=scoring_v4.SCHOOL_V4_VERSION_CODE,
+        )
+        self.assertEqual(direct_res["grade"], "S")
+        self.assertEqual(direct_res["school_bonus"], 25)
+        self.assertEqual(direct_res["school_adjustment"]["school_fit"], "direct")
+
+        # 2) 本校优势专业 + 低分民办保底 → 高分且命中本校高匹配加成
+        high_res = scoring_v4.score_lead_v4(
+            [ev("我学考180分想报无人机或新能源汽车，湖南有民办大专保底推荐吗？")],
+            settings,
+            v4_config=school_cfg,
+            version_code=scoring_v4.SCHOOL_V4_VERSION_CODE,
+        )
+        self.assertIn(high_res["grade"], ("S", "A"))
+        self.assertGreaterEqual(high_res["school_bonus"], 15)
+
+        # 3) 明确排斥民办：在 v4.0-school 下封顶 C 类，避免混入 S/A；在通用 v4.0-default 下仍不受民办限制
+        reject_ev = [ev("我中专二年级，不想去民办大专，明年想走公办单招，210分稳不稳？", comment_published_at="2026-06-15T10:00:00+08:00")]
+        reject_school = scoring_v4.score_lead_v4(reject_ev, settings, v4_config=school_cfg, version_code="v4.0-school")
+        self.assertEqual(reject_school["grade"], "C")
+        self.assertTrue(any(c["code"] == "school_reject_private" for c in reject_school["caps"]))
+
+        reject_generic = scoring_v4.score_lead_v4(reject_ev, settings, v4_config=scoring_v4.default_v4_config())
+        self.assertEqual(reject_generic["grade"], "S")
+
+        # 4) 仅问本校未设专业（口腔医学）→ 封顶 B 类
+        excl_res = scoring_v4.score_lead_v4(
+            [ev("我2027届学考240分，想走单招报口腔医学，湖南有什么大专推荐？")],
+            settings,
+            v4_config=school_cfg,
+            version_code="v4.0-school",
+        )
+        self.assertIn(excl_res["grade"], ("B", "C"))
+        self.assertTrue(any(c["code"] == "school_excluded_major" for c in excl_res["caps"]))
+
+        # 5) 纯领资料即便含校名，也绝不触发本校直询加成进入 S/A
+        mat_res = scoring_v4.score_lead_v4(
+            [ev("求一份株洲科技职业学院单招资料谢谢")],
+            settings,
+            v4_config=school_cfg,
+            version_code="v4.0-school",
+        )
+        self.assertNotIn(mat_res["grade"], ("S", "A"))
+        self.assertEqual(mat_res["school_bonus"], 0)
+
+        # 6) API 正式应用 v4.0-school 到主线索池并重算，支持按 S 级筛选、保留标注，且可一键切回 v3
+        with db.session() as conn:
+            conn.executescript("DELETE FROM lead_annotations; DELETE FROM follow_logs; DELETE FROM evidences; DELETE FROM leads;")
+            service.ingest_records(conn, [
+                {
+                    "text": "2027株洲科技职业学院无人机专业多少分，我中专210分稳不稳？",
+                    "nickname": "株科直询生", "author_id": "ap_direct", "author_region": "湖南",
+                    "keyword": "株洲科技职业学院", "video_id": "v_ap1", "data_mode": "real",
+                },
+                {
+                    "text": "我中专二年级，不想去民办大专，明年想走公办单招，210分稳不稳？",
+                    "nickname": "只考公办生", "author_id": "ap_reject", "author_region": "湖南",
+                    "keyword": "湖南单招", "video_id": "v_ap2", "data_mode": "real",
+                    "comment_published_at": "2026-06-15T10:00:00+08:00",
+                },
+            ], comment_max_age_days=0)
+            direct_id = int(conn.execute("SELECT id FROM leads WHERE nickname = '株科直询生'").fetchone()["id"])
+            reject_id = int(conn.execute("SELECT id FROM leads WHERE nickname = '只考公办生'").fetchone()["id"])
+            service.set_annotation(conn, direct_id, {"label": "high_intent", "note": "人工重点标记"})
+
+        st, applied = self.request("POST", "/api/scoring/apply", {"version_code": "v4.0-school"})
+        self.assertEqual(st, 200)
+        self.assertEqual(applied["lead_scoring_version"]["version_code"], "v4.0-school")
+        self.assertEqual(applied["rescored"], 2)
+
+        st, s_leads = self.request("GET", "/api/leads?grade=S")
+        self.assertEqual(st, 200)
+        self.assertEqual([i["nickname"] for i in s_leads["items"]], ["株科直询生"])
+
+        st, c_leads = self.request("GET", "/api/leads?grade=C")
+        self.assertEqual(st, 200)
+        self.assertEqual([i["nickname"] for i in c_leads["items"]], ["只考公办生"])
+
+        st, ov = self.request("GET", "/api/overview")
+        self.assertEqual(st, 200)
+        self.assertEqual(ov["kpis"]["grade_s"], 1)
+        self.assertEqual(ov["meta"]["lead_scoring_version"]["version_code"], "v4.0-school")
+
+        # 验证标注未受影响且新入库线索自动走 v4.0-school
+        with db.session() as conn:
+            ann = service.get_annotation(conn, direct_id)
+            self.assertEqual(ann["label"], "high_intent")
+            service.ingest_records(conn, [{
+                "text": "2027株洲科技职业学院轨道交通学费多少，中专200分能上吗？",
+                "nickname": "新入库直询生", "author_id": "ap_new_s", "author_region": "湖南",
+                "keyword": "株洲科技职业学院", "video_id": "v_ap3", "data_mode": "real",
+            }], comment_max_age_days=0)
+            new_row = conn.execute("SELECT grade, score FROM leads WHERE nickname = '新入库直询生'").fetchone()
+            self.assertEqual(new_row["grade"], "S")
+
+        # 切回旧版 v3 基线并重算，恢复 A/B/C
+        st, back_v3 = self.request("POST", "/api/scoring/apply", {"version_code": "v3-legacy"})
+        self.assertEqual(st, 200)
+        self.assertEqual(back_v3["lead_scoring_version"]["version_code"], "v3-legacy")
+        with db.session() as conn:
+            row_after = conn.execute("SELECT grade FROM leads WHERE id = ?", (reject_id,)).fetchone()
+            self.assertIn(row_after["grade"], ("A", "B", "C"))
+
+    def test_real_batch_calibration_bare_scores_and_chatter_suppression(self) -> None:
+        settings = db.default_settings()
+        school_cfg = scoring_v4.school_v4_config()
+
+        # 1) 裸三位数分数 + 口语择校短评，稳定进入 S/A 档
+        for text, min_grades in (
+            ("246可以去大众传媒学数字媒体技术吗？", ("S",)),
+            ("学考241，可不可以报科职动漫专业[憨笑]", ("S", "A")),
+            ("学考245 报劳动人事职业学院有风险吗", ("S", "A")),
+            ("239可以上湖南机电吗", ("S", "A")),
+            ("231可以报张家界航校的动漫制作技术吗", ("S", "A")),
+            ("199专业院校稳一点[尬笑]", ("S", "A")),
+            ("学考224能报什么专业，可以上吗", ("S", "A")),
+            ("学考227适合报什么学校", ("S", "A")),
+        ):
+            res = scoring_v4.score_lead_v4([ev(text)], settings, v4_config=school_cfg, version_code="v4.0-school")
+            self.assertIn(res["grade"], min_grades, f"'{text}' got {res['grade']}({res['score']})")
+
+        # 2) 院校名清洗：不吃进动词“报”，且识别“湖南机电”“科职”
+        self.assertEqual(scoring.extract_mentioned_colleges("学考245 报劳动人事职业学院有风险吗"), ["劳动人事职业学院"])
+        self.assertIn("湖南机电", scoring.extract_mentioned_colleges("239可以上湖南机电吗"))
+        self.assertIn("科职", scoring.extract_mentioned_colleges("学考241，可不可以报科职动漫专业"))
+
+        # 3) 反驳/晒校/吃瓜/已毕业：全部压回 C 类且不给本校高匹配
+        for chatter in (
+            "湖南工程职业技术学院绝对不是保底",
+            "长沙商贸旅游环境我觉得是长沙学校里面最好的，不接受反驳[呲牙]",
+            "这么说吧，铁路是大专生的最佳归属[柴犬]",
+            "没看到我老婆的湖南外贸旅游职业技术学院[捂脸]",
+            "机电职院毕业，现在能混个40来万一年，相当满足了。[捂脸]",
+            "我也是顶流大专毕业的人呐[捂脸]",
+        ):
+            res = scoring_v4.score_lead_v4([ev(chatter)], settings, v4_config=school_cfg, version_code="v4.0-school")
+            self.assertEqual(res["grade"], "C", f"chatter '{chatter}' should be C, got {res['grade']}({res['score']})")
+            self.assertEqual(res["school_bonus"], 0, f"chatter '{chatter}' should have 0 school_bonus")
+            base = scoring.score_lead([ev(chatter)], settings)
+            self.assertEqual(base["school_fit"], "general", f"chatter '{chatter}' school_fit should be general")
+
+        # 4) 问号不变性仍然成立
+        r_no_q = scoring_v4.score_lead_v4([ev("246可以去大众传媒学数字媒体技术吗")], settings, v4_config=school_cfg)
+        r_with_q = scoring_v4.score_lead_v4([ev("246可以去大众传媒学数字媒体技术吗？")], settings, v4_config=school_cfg)
+        self.assertEqual(r_no_q["score"], r_with_q["score"])
 
 
 if __name__ == "__main__":

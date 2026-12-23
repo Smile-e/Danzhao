@@ -12,18 +12,21 @@ from .scoring import (
     contacts_count,
     detect_college_region,
     detect_mentioned_region,
+    evaluate_school_fit,
     extract_contacts,
     extract_mentioned_colleges,
     is_noise_comment,
     looks_like_creator,
     merge_contacts,
     normalize_ip_location,
+    parse_school_profile,
 )
 
 ENGINE_V3 = "v3"
 ENGINE_V4 = "v4"
 LEGACY_V3_VERSION_CODE = "v3-legacy"
 DEFAULT_V4_VERSION_CODE = "v4.0-default"
+SCHOOL_V4_VERSION_CODE = "v4.0-school"
 
 # 100 分制 7 维默认权重（总和 100 分）
 DEFAULT_V4_WEIGHTS: Dict[str, int] = {
@@ -129,20 +132,30 @@ _MATERIAL_CLAIM_RE = re.compile(
 # 维度 1：个性化升学需求（禁止将孤立的“可以吗/行吗/行不行”或问号本身识别为录取咨询）
 _SCORE_MENTION_RE = re.compile(
     r"(?:学考|语数英|文化分?|文化课|平时分?|平时成绩|模考|联考|三科|总分|考了|大概|只有|才|目前|现在|成绩)"
-    r".{0,4}(?:\d{2,3}\s*(?:分|多分|左右|上下)?)|"
+    r".{0,4}(?:\d{2,3}(?![\d来多]?[万千百元块岁年届月日号])\s*(?:分|多分|左右|上下)?)|"
     r"(?<!\d)(?:[1-5]\d{2}|[6-9]\d)\s*(?:分|多分)(?:左右|上下)?|"
+    r"(?<![\dA-Za-z])(?:1\d{2}|2\d{2}|300)(?![\d来多]?[万千百元块岁年届月日号])(?![\d])\s*"
+    r"(?:可以|能|能不能|可不可以|适合|考|报|去|上|进|稳|冲|专业|院校|学校|大专|公办|民办|有戏|有机会|有风险|怎么样|咋报|选|挑)|"
     r"(?:偏科|成绩(?:不太好|不好|一般|差|很差|中等|倒数)|基础(?:差|弱|一般|不好)|语数英(?:很差|不好|一般)|数学(?:不好|差|零基础)|英语(?:不好|差|零基础))"
 )
+_BARE_HUNAN_SCORE_RE = re.compile(r"(?<![\dA-Za-z])(?:1\d{2}|2\d{2}|300)(?![\d来多]?[万千百元块岁年届月日号])(?![\d])")
 _SCORE_COLLEGE_ASK_RE = re.compile(
     r"(?:多少分|几分|分数线|录取分|最低分|控线|够不够|够分|差几分|分能上|分能报|分能进|分能考|分可以报|分能去|"
     r"能报(?:什么|哪|哪些|哪个|啥)|能上(?:什么|哪|哪些|哪个|啥)|能考(?:什么|哪|哪些|哪个|啥)|"
-    r"冲(?:一下|一冲|哪个|哪所)|保底|稳妥|梯队|性价比|挑学校|选学校|择校|推荐.{0,6}(?:学校|院校|大专|公办))"
+    r"适合(?:报|上|考|读|去|选)(?:什么|哪|哪些|哪个|啥)|"
+    r"(?:考|填|报|选)(?:哪个|哪所|哪家)(?:学校|院校|大专|专业)?|"
+    r"(?:稳一点|稳妥点|稳一些|求稳)|"
+    r"冲(?:一下|一冲|哪个|哪所)|"
+    r"(?<!绝对不是)(?<!绝不是)(?<!并不是)(?<!不是)(?<!并非)(?<!不算)保底|"
+    r"稳妥|梯队|性价比|挑学校|选学校|择校|推荐.{0,6}(?:学校|院校|大专|公办))"
 )
 _ADMISSION_CHANCE_RE = re.compile(
-    r"(?:稳不稳|稳吗|稳不|有希望吗|希望大吗|机会大吗|有机会吗|有机会.{0,4}(?:吗|不|没)|"
+    r"(?:稳不稳|稳吗|稳不|稳一点|稳妥点|有希望吗|希望大吗|机会大吗|有机会吗|有机会.{0,4}(?:吗|不|没)|"
     r"概率(?:多大|大吗|高吗)|录取(?:概率|机会)|被录取(?:概率|机会)|"
+    r"有风险吗|风险大吗|风险高吗|悬吗|悬不悬|容易吗|容易不|好过吗|好过不|"
     r"好考吗|好考不|好进吗|好进不|难考吗|难不难|难进吗|"
     r"能上岸吗|好上岸吗|能被?录取?(?:吗|不)?|能不能被?录取?|会不会被?录取?|录得上吗|"
+    r"(?:可以|能|能不能|可不可以)(?:上|去|进|考上|考进|录进)[\u4e00-\u9fff]{2,16}(?:吗|嘛|不)|"
     r"能上吗|能上不|能进吗|能进不|考得上吗|有戏吗|戏大吗|靠不靠谱)"
 )
 _ELIGIBILITY_RE = re.compile(
@@ -155,7 +168,8 @@ _ELIGIBILITY_RE = re.compile(
 _MAJOR_RECOMMEND_RE = re.compile(
     r"(?:什么专业|啥专业|哪个专业|哪些专业|专业推荐|推荐.{0,4}专业|专业怎么选|选什么专业|学什么专业|"
     r"好就业|就业(?:怎么样|如何|前景|率|好不好)|有前途|吃香|热门专业|冷门专业|适合(?:男生|女生|女孩子|男孩子)|"
-    r"(?:专业|方向).{0,6}(?:对比|选哪个|哪个好|怎么样|行不行|好不好|坑不坑))"
+    r"(?:薪资|待遇|工资|前景|出路).{0,4}(?:怎么样|如何|高不高|好不好)|"
+    r"(?:分析检验|技术|专业|方向).{0,6}(?:对比|选哪个|哪个好|怎么样|如何|行不行|好不好|坑不坑))"
 )
 _PARENT_IDENTITY_RE = re.compile(
     r"(?:我家(?:孩子|娃|儿子|女儿|闺女|丫头|崽|小孩|男孩|女孩)|"
@@ -183,7 +197,8 @@ _EXPLICIT_WILL_RE = re.compile(
 _ACTIVE_CONSIDER_RE = re.compile(
     r"(?:考虑.{0,4}(?:单招|大专|高职)|在了解.{0,4}(?:单招|学校|院校)|想了解.{0,6}(?:单招|报名|学校|专业|院校)|"
     r"纠结.{0,6}(?:单招|高考|学校|专业)|(?:单招|高考).{0,4}(?:选哪个|怎么选|哪个好)|"
-    r"(?:请问|问一下|问下|请教|咨询一下|求推荐|帮看看|帮忙看看).{0,10}(?:单招|学校|院校|公办|大专|专业|分数|录取|报名))"
+    r"(?:请问|问一下|问下|请教|咨询一下|求推荐|帮看看|帮忙看看).{0,10}(?:单招|学校|院校|公办|大专|专业|分数|录取|报名)|"
+    r"(?:老师|学长|学姐).{0,8}(?:填哪个|报哪个|考哪个|选哪个|推荐|能上|稳吗|容易吗|好一点))"
 )
 _TOPIC_CORE_RE = re.compile(r"(?:单招|高职|大专|专科|对口升学|公办院校|职业学院|职业技术学院)")
 
@@ -191,6 +206,7 @@ _TOPIC_CORE_RE = re.compile(r"(?:单招|高职|大专|专科|对口升学|公办
 _GENERAL_COLLEGE_QUERY_RE = re.compile(
     r"(?:公办(?:学校|院校|大专|高职)?|公立(?:学校|院校|大专)?|民办(?:学校|院校|大专)?|双高院校|"
     r"哪些(?:学校|院校|大专)|什么(?:学校|院校|大专)|哪所(?:学校|院校|大专)|哪个(?:学校|院校|大专)|"
+    r"(?:考|填|报|选)(?:哪个|哪所|哪家)|专业院校|"
     r"(?:学校|院校|大专)推荐|推荐.{0,5}(?:学校|院校|大专)|择校|校考)"
 )
 _SPECIFIC_MAJOR_RE = re.compile(
@@ -204,7 +220,7 @@ _SPECIFIC_MAJOR_RE = re.compile(
     r"土木工程|建筑工程|工程造价|消防|司法|警校|烹调|烹饪|西点|酒店管理|旅游管理|宠物医疗|畜牧兽医)"
 )
 _GENERAL_MAJOR_QUERY_RE = re.compile(
-    r"(?:什么专业|啥专业|哪个专业|哪些专业|专业推荐|选专业|挑专业|跨专业|专业组|好就业|就业前景|热门专业)"
+    r"(?:什么专业|啥专业|哪个专业|哪些专业|专业推荐|选专业|挑专业|跨专业|专业组|专业院校|好就业|就业前景|热门专业)"
 )
 
 # 维度 5：学生身份（家长由 _PARENT_IDENTITY_RE 识别）
@@ -244,8 +260,15 @@ _V4_MARKETING_RE = re.compile(
 )
 _ALREADY_STATIC_RE = re.compile(
     r"(?:(?:已经|现在)在读大专|大专在读|现在大[一二三]了?|我大[一二三]了?|"
+    r"(?<!没)(?<!未)(?<!快)(?<!将)(?<!要)(?:大专|专科|高职|职院|职业学院|技术学院|大学)毕业(?!证)|"
     r"大专早毕业|早(?:就)?大专毕业|大学早毕业|毕业好几年|已经工作|"
     r"过来人(?:说一句|劝一句|告诉你|表示|经验)|学长告诉你|学姐告诉你|201\d年上岸)"
+)
+# 纯吃瓜/反驳/晒校/泛评价（不含分数与实质咨询提问时，不触发择校或本校加分）
+_NON_INQUIRY_REBUTTAL_RE = re.compile(
+    r"(?:绝对不是|绝不是|根本不是|肯定不是|不接受反驳|最佳归属|天花板|"
+    r"我觉得是.{0,12}最好(?:的|了)|"
+    r"没看到我(?:老婆|老公|对象|女朋友|男朋友|媳妇)|我(?:老婆|老公|媳妇)的)"
 )
 _ALREADY_ADMITTED_CANDIDATE_RE = re.compile(
     r"(?:已经上岸|已上岸|上岸了|去年上岸|今年已上岸|成功上岸|早就上岸|"
@@ -287,6 +310,14 @@ def default_v4_config() -> Dict[str, Any]:
     return {
         "weights": dict(DEFAULT_V4_WEIGHTS),
         "thresholds": dict(DEFAULT_V4_THRESHOLDS),
+    }
+
+
+def school_v4_config() -> Dict[str, Any]:
+    return {
+        "weights": dict(DEFAULT_V4_WEIGHTS),
+        "thresholds": dict(DEFAULT_V4_THRESHOLDS),
+        "school_mode": True,
     }
 
 
@@ -340,7 +371,10 @@ def validate_v4_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not (100 >= thresholds["grade_s"] > thresholds["grade_a"] > thresholds["grade_b"] >= 1):
         raise ValueError("等级阈值必须满足 100 >= S > A > B >= 1")
 
-    return {"weights": weights, "thresholds": thresholds}
+    result: Dict[str, Any] = {"weights": weights, "thresholds": thresholds}
+    if bool(config.get("school_mode")):
+        result["school_mode"] = True
+    return result
 
 
 def _normalize_for_dedup(text: str) -> str:
@@ -399,11 +433,40 @@ def is_interaction_command(text: str) -> bool:
     return False
 
 
-def _has_substantive_personalized_need_in_comment(compact: str) -> bool:
-    """判断单条评论是否包含实质性个性化升学问题（不含孤立“可以吗”礼貌用语、不含单纯家长自报身份）。"""
+def _has_score_in_comment(compact: str) -> bool:
     if not compact:
         return False
-    has_score = bool(_SCORE_MENTION_RE.search(compact) or A_CLASS_SCORE_RE.search(compact))
+    if _SCORE_MENTION_RE.search(compact) or A_CLASS_SCORE_RE.search(compact):
+        return True
+    if _BARE_HUNAN_SCORE_RE.search(compact) and (
+        bool(extract_mentioned_colleges(compact)) or bool(_SPECIFIC_MAJOR_RE.search(compact))
+    ):
+        return True
+    return False
+
+
+def _is_non_inquiry_chatter(compact: str) -> bool:
+    """判断单条评论是否为纯反驳/晒校/吃瓜评论（无分数、无实质报考咨询）。"""
+    if not compact or not _NON_INQUIRY_REBUTTAL_RE.search(compact):
+        return False
+    if _has_score_in_comment(compact):
+        return False
+    if (
+        _EXPLICIT_WILL_RE.search(compact)
+        or _ADMISSION_CHANCE_RE.search(compact)
+        or _ELIGIBILITY_RE.search(compact)
+        or _ACTION_TRAINING_RE.search(compact)
+        or _ACTION_REGISTRATION_RE.search(compact)
+    ):
+        return False
+    return True
+
+
+def _has_substantive_personalized_need_in_comment(compact: str) -> bool:
+    """判断单条评论是否包含实质性个性化升学问题（不含孤立“可以吗”礼貌用语、不含单纯家长自报身份）。"""
+    if not compact or _is_non_inquiry_chatter(compact):
+        return False
+    has_score = _has_score_in_comment(compact)
     has_score_ask = bool(_SCORE_COLLEGE_ASK_RE.search(compact))
     has_chance = bool(_ADMISSION_CHANCE_RE.search(compact))
     has_elig = bool(_ELIGIBILITY_RE.search(compact))
@@ -644,10 +707,12 @@ def score_lead_v4(
         and all(is_pure_material_claim(t) or is_interaction_command(t) for t in texts)
     )
 
-    # 仅在非水评/非口令/非纯领资料的评论集合中识别实质需求（保护正常评论，过滤纯领资料）
+    # 仅在非水评/非口令/非纯领资料/非纯吃瓜反驳的评论集合中识别实质需求（保护正常评论，过滤纯领资料与吃瓜反驳）
     non_material_comments = [
         c for raw_t, c, _pub in ev_pairs
-        if not is_interaction_command(raw_t) and not is_pure_material_claim(raw_t)
+        if not is_interaction_command(raw_t)
+        and not is_pure_material_claim(raw_t)
+        and not _is_non_inquiry_chatter(c)
     ]
 
     signals: List[Dict[str, Any]] = []
@@ -659,7 +724,7 @@ def score_lead_v4(
 
     # ---- 维度 1：个性化升学需求 (默认 25 分；严禁问号有无影响得分) ----
     need_hits: List[Tuple[str, float]] = []
-    has_score_mention = any(bool(_SCORE_MENTION_RE.search(c) or A_CLASS_SCORE_RE.search(c)) for c in non_material_comments)
+    has_score_mention = any(_has_score_in_comment(c) for c in non_material_comments)
     has_score_college_ask = any(bool(_SCORE_COLLEGE_ASK_RE.search(c)) for c in non_material_comments)
     has_admission_chance = any(bool(_ADMISSION_CHANCE_RE.search(c)) for c in non_material_comments)
     has_eligibility = any(bool(_ELIGIBILITY_RE.search(c)) for c in non_material_comments)
@@ -705,7 +770,11 @@ def score_lead_v4(
         elif any(_ACTIVE_CONSIDER_RE.search(c) for c in non_material_comments):
             intent_ratio = 0.65
             intent_hits.append("积极咨询与规划单招")
-        elif any(_TOPIC_CORE_RE.search(c) for c in non_material_comments) and need_hits:
+        elif need_hits and (
+            any(_TOPIC_CORE_RE.search(c) for c in non_material_comments)
+            or has_score_mention
+            or bool(mentioned_colleges)
+        ):
             intent_ratio = 0.45
             intent_hits.append("围绕单招升学实质发问")
     intent_points = round(weights["clear_intent"] * intent_ratio)
@@ -728,10 +797,15 @@ def score_lead_v4(
     cm_hits: List[str] = []
     college_share = 0.0
     major_share = 0.0
-    if not all_pure_digits_or_noise and not all_interaction_commands and not all_pure_material_claim:
-        if mentioned_colleges:
+    if non_material_comments and not all_pure_digits_or_noise and not all_interaction_commands and not all_pure_material_claim:
+        active_colleges: List[str] = []
+        for c in non_material_comments:
+            for col in extract_mentioned_colleges(c):
+                if col not in active_colleges:
+                    active_colleges.append(col)
+        if active_colleges:
             college_share = 0.65
-            cm_hits.append(f"具体意向院校（{mentioned_colleges[0][:10]}）")
+            cm_hits.append(f"具体意向院校（{active_colleges[0][:10]}）")
         elif any(_GENERAL_COLLEGE_QUERY_RE.search(c) for c in non_material_comments):
             college_share = 0.45
             cm_hits.append("公办/民办院校选择需求")
@@ -770,10 +844,12 @@ def score_lead_v4(
             else:
                 persona_v4 = "普高生"
                 identity_hits.append("普高学生身份")
-        elif any(_SELF_IMPLIED_STUDENT_RE.search(c) for c in non_material_comments) and (need_hits or intent_hits):
+        elif (
+            any(_SELF_IMPLIED_STUDENT_RE.search(c) for c in non_material_comments) or has_score_mention
+        ) and (need_hits or intent_hits):
             identity_ratio = 0.50
             persona_v4 = "疑似考生本人"
-            identity_hits.append("第一人称升学咨询")
+            identity_hits.append("报分/第一人称升学咨询")
     identity_points = round(weights["identity"] * identity_ratio)
 
     # ---- 维度 6：实际行动阶段 (默认 10 分；逐条匹配) ----
@@ -933,6 +1009,111 @@ def score_lead_v4(
             "reason": "仅表达领取资料/考纲/规划表且无实质性个性化升学问题，最高仅可评为 B 类（禁止进入 S/A 类）",
         })
 
+    # ---- 本校招生适配修正（仅在 school_mode=True 时生效，如 v4.0-school 株洲科技职业学院招生版） ----
+    school_mode = bool(cfg.get("school_mode"))
+    school_bonus = 0
+    school_adjustment: Optional[Dict[str, Any]] = None
+    if school_mode:
+        school_profile = parse_school_profile(settings)
+        school_name = school_profile["name"]
+        fit_res = evaluate_school_fit(
+            evidences,
+            settings,
+            mentioned_colleges=mentioned_colleges,
+            is_noise=all_pure_digits_or_noise or all_interaction_commands,
+            is_creator=effective_creator or is_marketing,
+        )
+        fit_key = str(fit_res.get("school_fit") or "general")
+        fit_reasons = list(fit_res.get("school_fit_reasons") or [])
+        fit_majors = list(fit_res.get("matched_majors") or [])
+        fit_rejects_private = bool(fit_res.get("rejects_private"))
+        has_substantive_inquiry = bool(need_points > 0 or intent_points > 0 or action_points > 0 or has_contact)
+        eligible_for_bonus = (
+            not is_marketing
+            and not effective_creator
+            and not is_already_enrolled
+            and not is_explicit_rejection
+            and not all_pure_digits_or_noise
+            and not all_interaction_commands
+            and not all_pure_material_claim
+            and bool(non_material_comments)
+        )
+        adj_reasons: List[str] = []
+        if fit_key == "direct" and eligible_for_bonus and not fit_rejects_private:
+            school_bonus = 25
+            adj_reasons = fit_reasons[:2] or [f"直询{school_name}"]
+            signals.append({
+                "label": f"本校直询加成（{school_name}）",
+                "dimension": "school_fit",
+                "points": school_bonus,
+                "kind": "positive",
+            })
+        elif fit_key == "high" and eligible_for_bonus and has_substantive_inquiry and not fit_rejects_private:
+            pts = 0
+            if len(fit_majors) >= 2:
+                pts += 15
+            elif len(fit_majors) == 1:
+                pts += 12
+            if any("民办" in r or "保底" in r or "低分" in r for r in fit_reasons):
+                pts += 12
+            if any("本地" in r or "核心招生圈" in r for r in fit_reasons):
+                pts += 6
+            school_bonus = min(24, max(10, pts))
+            adj_reasons = fit_reasons[:2]
+            signals.append({
+                "label": f"本校高匹配：{'、'.join(adj_reasons) if adj_reasons else school_name}",
+                "dimension": "school_fit",
+                "points": school_bonus,
+                "kind": "positive",
+            })
+        elif fit_key == "overflow" and eligible_for_bonus and has_substantive_inquiry and not fit_rejects_private:
+            school_bonus = 12 if has_score_mention else 8
+            adj_reasons = fit_reasons[:2]
+            signals.append({
+                "label": f"同城竞品溢出：{'、'.join(adj_reasons) if adj_reasons else '公办求稳可保底'}",
+                "dimension": "school_fit",
+                "points": school_bonus,
+                "kind": "positive",
+            })
+        elif fit_key == "mismatch":
+            adj_reasons = fit_reasons[:2]
+            if fit_rejects_private:
+                penalties.append({
+                    "code": "school_reject_private",
+                    "label": f"明确排斥民办（不利于{school_name}转化）",
+                    "points": -35,
+                })
+                caps.append({
+                    "code": "school_reject_private",
+                    "label": "排斥民办封顶 C 类",
+                    "max_grade": "C",
+                    "max_score": max(0, thresholds["grade_b"] - 1),
+                    "reason": f"考生明确排斥民办或仅考虑公办，不适合作为{school_name}高意向优先跟进，封顶 C 类",
+                })
+            else:
+                penalties.append({
+                    "code": "school_excluded_major",
+                    "label": f"仅问{school_name}未设专业（慎跟）",
+                    "points": -20,
+                })
+                caps.append({
+                    "code": "school_excluded_major",
+                    "label": "非本校开设专业封顶 B 类",
+                    "max_grade": "B",
+                    "max_score": max(0, thresholds["grade_a"] - 1),
+                    "reason": f"考生意向专业不在{school_name}开设范围内，最高仅评 B 类",
+                })
+        school_adjustment = {
+            "enabled": True,
+            "school_name": school_name,
+            "school_fit": fit_key,
+            "school_fit_label": fit_res.get("school_fit_label") or "",
+            "bonus": school_bonus,
+            "matched_majors": fit_majors,
+            "rejects_private": fit_rejects_private,
+            "reasons": adj_reasons,
+        }
+
     for pen in penalties:
         signals.append({
             "label": pen["label"],
@@ -941,7 +1122,7 @@ def score_lead_v4(
             "kind": "negative",
         })
 
-    raw_positive = sum(int(d["points"]) for d in dimensions)
+    raw_positive = sum(int(d["points"]) for d in dimensions) + school_bonus
     total_penalty = sum(int(p["points"]) for p in penalties)
     score_before_cap = max(0, min(100, raw_positive + total_penalty))
     final_score = score_before_cap
@@ -960,6 +1141,8 @@ def score_lead_v4(
         grade = "C"
 
     pos_parts = [f"{d['label']}+{d['points']}" for d in dimensions if d["points"] > 0]
+    if school_bonus > 0 and school_adjustment:
+        pos_parts.append(f"{school_adjustment['school_fit_label']}+{school_bonus}")
     neg_parts = [f"{p['label']}{p['points']}" for p in penalties]
     cap_parts = [c["label"] for c in caps]
     explain_chunks: List[str] = [f"新引擎 {final_score} 分（{grade} 类）"]
@@ -978,6 +1161,8 @@ def score_lead_v4(
         "version_code": version_code,
         "score": final_score,
         "raw_positive": raw_positive,
+        "school_bonus": school_bonus,
+        "school_adjustment": school_adjustment,
         "total_penalty": total_penalty,
         "score_before_cap": score_before_cap,
         "grade": grade,

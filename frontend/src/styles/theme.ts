@@ -1,0 +1,75 @@
+import type { ThemeConfig } from 'antd';
+
+export const campusTheme: ThemeConfig = {
+  token: {
+    colorPrimary: '#1d4ed8',
+    colorInfo: '#1d4ed8',
+    colorSuccess: '#15803d',
+    colorWarning: '#b45309',
+    colorError: '#dc2626',
+    colorTextBase: '#111827',
+    colorTextSecondary: '#4b5563',
+    colorTextTertiary: '#6b7280',
+    colorBgLayout: '#f7f8fa',
+    colorBgContainer: '#ffffff',
+    colorBorder: '#e5e7eb',
+    colorBorderSecondary: '#f1f3f5',
+    borderRadius: 6,
+    borderRadiusLG: 10,
+    borderRadiusSM: 5,
+    fontFamily:
+      '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    fontSize: 13.5,
+    controlHeight: 32,
+    boxShadowSecondary: '0 4px 16px rgba(15, 23, 42, 0.06)',
+  },
+  components: {
+    Layout: {
+      siderBg: '#ffffff',
+      headerBg: '#ffffff',
+      bodyBg: '#f7f8fa',
+    },
+    Menu: {
+      itemBg: 'transparent',
+      itemSelectedBg: '#f1f5f9',
+      itemHoverBg: '#f8fafc',
+      itemSelectedColor: '#111827',
+      itemColor: '#4b5563',
+      groupTitleColor: '#9ca3af',
+      itemBorderRadius: 6,
+      itemMarginInline: 10,
+      itemHeight: 36,
+      activeBarBorderWidth: 0,
+    },
+    Table: {
+      headerBg: '#fafafa',
+      headerColor: '#6b7280',
+      headerSplitColor: 'transparent',
+      rowHoverBg: '#f9fafb',
+      borderColor: '#f1f3f5',
+      cellPaddingBlock: 11,
+      cellPaddingInline: 14,
+    },
+    Button: {
+      primaryShadow: 'none',
+      defaultShadow: 'none',
+      fontWeight: 500,
+    },
+    Tabs: {
+      inkBarColor: '#111827',
+      itemSelectedColor: '#111827',
+      itemHoverColor: '#111827',
+      itemColor: '#6b7280',
+      titleFontSize: 13.5,
+    },
+    Segmented: {
+      trackBg: '#f3f4f6',
+      itemSelectedBg: '#ffffff',
+      itemSelectedColor: '#111827',
+      itemColor: '#6b7280',
+    },
+    Tag: {
+      borderRadiusSM: 4,
+    },
+  },
+};

@@ -49,10 +49,80 @@ class TaskManager:
         self._lock = threading.Lock()
         self._processes: Dict[int, Tuple[subprocess.Popen, Any]] = {}
         self._login_process: Optional[subprocess.Popen] = None
+        self._lookup_process: Optional[subprocess.Popen] = None
+        self._lookup_info: Optional[Dict[str, Any]] = None
+        self._last_lookup: Optional[Dict[str, Any]] = None
+        self._batch_process: Optional[subprocess.Popen] = None
+        self._batch_info: Optional[Dict[str, Any]] = None
 
     def is_login_open(self) -> bool:
         with self._lock:
             return self._login_process is not None and self._login_process.poll() is None
+
+    def is_lookup_open(self) -> bool:
+        with self._lock:
+            return self._lookup_process is not None and self._lookup_process.poll() is None
+
+    def active_lookup(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if self._lookup_process is None or self._lookup_process.poll() is not None:
+                return None
+            return dict(self._lookup_info) if self._lookup_info else None
+
+    def last_lookup(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return dict(self._last_lookup) if self._last_lookup else None
+
+    def is_batch_active(self) -> bool:
+        with self._lock:
+            return self._batch_process is not None and self._batch_process.poll() is None
+
+    def active_batch(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if self._batch_process is None or self._batch_process.poll() is not None:
+                return None
+            return dict(self._batch_info) if self._batch_info else None
+
+    @staticmethod
+    def _batch_control_file(job_id: int) -> Path:
+        return LOG_DIR / f"identity-batch-{int(job_id)}.control"
+
+    def _write_batch_control(self, job_id: int, signal_text: str) -> None:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        self._batch_control_file(job_id).write_text(signal_text, encoding="utf-8")
+
+    @staticmethod
+    def _clear_batch_control(job_id: int) -> None:
+        try:
+            TaskManager._batch_control_file(job_id).unlink()
+        except OSError:
+            pass
+
+    def _check_login_closed(self, mode: str) -> None:
+        # 与 launch_login 共用锁。在提交 queued 状态之前完成检查，禁止登录、单条补全和采集抢占同一配置目录。
+        if mode == "real" and self._login_process is not None and self._login_process.poll() is None:
+            raise service.ServiceError(
+                "抖音登录窗口仍在使用中。请完成登录并关闭雷达弹出的所有登录窗口，稍后再试。无需退出日常浏览器。"
+            )
+        if mode == "real" and self._lookup_process is not None and self._lookup_process.poll() is None:
+            lid = (self._lookup_info or {}).get("lead_id", "")
+            raise service.ServiceError(
+                f"正在按需补全线索 #{lid} 的公开抖音号，请等待该单条查询完成后再试。"
+            )
+        if mode == "real" and self._batch_process is not None and self._batch_process.poll() is None:
+            jid = (self._batch_info or {}).get("job_id", "")
+            raise service.ServiceError(
+                f"正在批量补全公开抖音号（任务 #{jid}），请先暂停或等待结束后再试。"
+            )
+
+    def reserve_task(self, payload: Dict[str, Any], retry_from: Optional[int] = None) -> Dict[str, Any]:
+        with self._lock, db.session() as conn:
+            if retry_from is not None:
+                task = service.create_retry_task(conn, retry_from)
+            else:
+                task = service.create_task(conn, payload)
+            self._check_login_closed(task["mode"])
+            return task
 
     def launch_login(self) -> Dict[str, Any]:
         import importlib.util
@@ -61,6 +131,12 @@ class TaskManager:
         with self._lock:
             if self._login_process is not None and self._login_process.poll() is None:
                 raise service.ServiceError("抖音登录窗口已打开，请在弹出的 Chrome 中完成登录")
+            if self._lookup_process is not None and self._lookup_process.poll() is None:
+                lid = (self._lookup_info or {}).get("lead_id", "")
+                raise service.ServiceError(f"正在按需补全线索 #{lid} 的公开抖音号，请等待完成后再打开登录窗口")
+            if self._batch_process is not None and self._batch_process.poll() is None:
+                jid = (self._batch_info or {}).get("job_id", "")
+                raise service.ServiceError(f"正在批量补全公开抖音号（任务 #{jid}），请先暂停或等待结束后再打开登录窗口")
             with db.session() as conn:
                 active_real = conn.execute(
                     "SELECT id FROM tasks WHERE mode = 'real' AND ("
@@ -101,6 +177,7 @@ class TaskManager:
                 raise service.ServiceError("任务正在运行")
             with db.session() as conn:
                 task = service.get_task(conn, task_id)
+                self._check_login_closed(task["mode"])
                 if service.is_task_active(task) and task["status"] != "queued":
                     raise service.ServiceError("任务当前状态不可启动")
                 log_path = LOG_DIR / f"task-{task_id}.log"
@@ -162,6 +239,11 @@ class TaskManager:
                     )
         except Exception:
             traceback.print_exc()
+        # P1-09B：采集结束后，如开启自动补全开关则入队并启动批量补全（此时采集浏览器已退出）
+        try:
+            self._maybe_enqueue_auto_identity_batch(task_id)
+        except Exception:
+            traceback.print_exc()
 
     def stop(self, task_id: int) -> Dict[str, Any]:
         with db.session() as conn:
@@ -194,8 +276,11 @@ class TaskManager:
 
     def restart(self, task_id: int) -> Dict[str, Any]:
         """重新运行已有任务：重置统计并启动新进程。"""
-        with db.session() as conn:
+        with self._lock, db.session() as conn:
             task = service.get_task(conn, task_id)
+            self._check_login_closed(task["mode"])
+            if service.is_task_active(task):
+                raise service.ServiceError("任务仍在运行，请先停止")
             if task["mode"] == "real":
                 active_real = conn.execute(
                     "SELECT id FROM tasks WHERE mode = 'real' AND ("
@@ -225,10 +310,413 @@ class TaskManager:
             )
         return self.launch(task_id)
 
+    def launch_identity_lookup(self, lead_id: int) -> Dict[str, Any]:
+        """按需发起单条线索的公开抖音号查询（互斥占用专用浏览器配置目录，绝不批量访问）。"""
+        import importlib.util
+        if importlib.util.find_spec("playwright") is None:
+            raise service.ServiceError(f"尚未安装 Playwright，{platform_utils.install_hint_text()}")
+        with self._lock:
+            self._check_login_closed("real")
+            with db.session() as conn:
+                active_real = conn.execute(
+                    "SELECT id FROM tasks WHERE mode = 'real' AND ("
+                    "status IN ('queued', 'running', 'stopping') "
+                    "OR (status = 'waiting_verification' AND finished_at IS NULL)"
+                    ") LIMIT 1"
+                ).fetchone()
+                if active_real:
+                    raise service.ServiceError(f"真实采集任务 #{active_real['id']} 正在使用浏览器，请等待结束后再补全")
+                target = service.mark_identity_lookup_pending(conn, lead_id)
+                lookup_version = int(target.get("lookup_version") or 0)
+                lead_snapshot = service.get_lead(conn, lead_id)
+            env = platform_utils.subprocess_env(ROOT)
+            log_path = LOG_DIR / f"identity-lookup-{lead_id}.log"
+            log_file = open(log_path, "ab", buffering=0)
+            try:
+                proc = subprocess.Popen(
+                    [
+                        sys.executable, "-X", "utf8", "-u", "-m", "collector.douyin_collector",
+                        "--lookup-lead-id", str(lead_id),
+                        "--expected-version", str(lookup_version),
+                    ],
+                    cwd=str(ROOT), stdout=log_file, stderr=subprocess.STDOUT, env=env,
+                    **platform_utils.popen_kwargs(new_group=True, hide_console=True),
+                )
+            except Exception:
+                log_file.close()
+                with db.session() as conn:
+                    res = service.apply_identity_lookup_result(
+                        conn, lead_id, error="无法启动单条补全进程", expected_version=lookup_version,
+                    )
+                with self._lock:
+                    self._last_lookup = {
+                        "lead_id": int(lead_id), "version": lookup_version,
+                        "ok": False, "result": str(res.get("result") or "failed"),
+                        "douyin_id": "", "error": str(res.get("error") or "无法启动单条补全进程"),
+                        "finished_at": db.now_iso(),
+                    }
+                raise service.ServiceError("无法启动单条补全进程")
+            with db.session() as conn:
+                service.set_identity_lookup_pid(conn, lead_id, proc.pid, lookup_version)
+            self._lookup_process = proc
+            info = {
+                "lead_id": int(lead_id),
+                "nickname": target["nickname"],
+                "pid": proc.pid,
+                "version": lookup_version,
+                "status": "pending",
+                "started_at": db.now_iso(),
+                "message": "正在打开该用户主页查询公开抖音号…",
+            }
+            self._lookup_info = info
+
+            def _watch_lookup(p: subprocess.Popen, fh: Any, target_id: int, expected_ver: int) -> None:
+                code = p.wait()
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+                final_outcome: Dict[str, Any] = {
+                    "lead_id": target_id, "version": expected_ver,
+                    "ok": False, "result": "failed", "douyin_id": "",
+                    "error": "", "finished_at": db.now_iso(),
+                }
+                try:
+                    with db.session() as conn:
+                        row = conn.execute(
+                            "SELECT douyin_id, douyin_id_status, douyin_id_source, douyin_id_lookup_result, "
+                            "douyin_id_error, douyin_id_version FROM leads WHERE id = ?",
+                            (target_id,),
+                        ).fetchone()
+                        if row:
+                            cur_ver = int(row["douyin_id_version"] or 0)
+                            cur_status = str(row["douyin_id_status"] or "")
+                            cur_res = str(row["douyin_id_lookup_result"] or "")
+                            cur_did = str(row["douyin_id"] or "")
+                            if cur_status == "pending" and cur_ver == expected_ver:
+                                err_msg = f"补全进程异常退出（退出码 {code}），请查看 logs/identity-lookup-{target_id}.log"
+                                service.apply_identity_lookup_result(
+                                    conn, target_id, error=err_msg,
+                                    expected_version=expected_ver, result_code="interrupted",
+                                )
+                                final_outcome.update({
+                                    "ok": False, "result": "interrupted",
+                                    "douyin_id": cur_did, "error": err_msg,
+                                })
+                            elif cur_ver != expected_ver and cur_res != "ok" and cur_res != "failed":
+                                final_outcome.update({
+                                    "ok": False, "result": "stale",
+                                    "douyin_id": cur_did,
+                                    "error": "检测到更新的人工修改或补全请求，本次结果已丢弃",
+                                })
+                            elif cur_res == "ok":
+                                final_outcome.update({
+                                    "ok": True, "result": "ok",
+                                    "douyin_id": cur_did, "error": "",
+                                })
+                            elif cur_res in ("failed", "interrupted"):
+                                final_outcome.update({
+                                    "ok": False, "result": cur_res,
+                                    "douyin_id": cur_did,
+                                    "error": str(row["douyin_id_error"] or "未获取到公开抖音号"),
+                                })
+                            else:
+                                final_outcome.update({
+                                    "ok": False, "result": "stale",
+                                    "douyin_id": cur_did,
+                                    "error": "补全结果未生效或被新操作覆盖",
+                                })
+                except Exception:
+                    traceback.print_exc()
+                with self._lock:
+                    self._last_lookup = final_outcome
+                    if self._lookup_process is p:
+                        self._lookup_process = None
+                        self._lookup_info = None
+
+            threading.Thread(
+                target=_watch_lookup, args=(proc, log_file, int(lead_id), lookup_version), daemon=True
+            ).start()
+        return {"ok": True, "lead": lead_snapshot, "lookup": dict(info)}
+
+    def _maybe_enqueue_auto_identity_batch(self, task_id: int) -> Optional[Dict[str, Any]]:
+        """采集任务结束后检查自动补全开关，满足条件则自动创建并启动批量补全任务。"""
+        job_id: Optional[int] = None
+        with db.session() as conn:
+            task = service.get_task(conn, task_id)
+            if task["mode"] != "real" or task["status"] not in ("completed", "partial_success"):
+                return None
+            job = service.create_auto_identity_batch_job(conn, source_task_id=task_id)
+            if not job:
+                return None
+            job_id = int(job["id"])
+        try:
+            return self.launch_identity_batch(job_id)
+        except Exception as exc:
+            with db.session() as conn:
+                service.finalize_identity_batch_pause(conn, job_id, reason="browser_error", message=str(exc))
+            return None
+
+    def create_identity_batch(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """创建并启动批量公开抖音号补全任务（与采集任务、登录窗口、单条补全严格互斥）。"""
+        import importlib.util
+        if importlib.util.find_spec("playwright") is None:
+            raise service.ServiceError(f"尚未安装 Playwright，{platform_utils.install_hint_text()}")
+        with self._lock:
+            self._check_login_closed("real")
+            with db.session() as conn:
+                active_real = conn.execute(
+                    "SELECT id FROM tasks WHERE mode = 'real' AND ("
+                    "status IN ('queued', 'running', 'stopping') "
+                    "OR (status = 'waiting_verification' AND finished_at IS NULL)"
+                    ") LIMIT 1"
+                ).fetchone()
+                if active_real:
+                    raise service.ServiceError(f"真实采集任务 #{active_real['id']} 正在使用浏览器，请等待结束后再批量补全")
+                active_job = service.get_active_identity_batch_job(conn)
+                if active_job:
+                    raise service.ServiceError(f"已有批量补全任务 #{active_job['id']} 正在进行，请先暂停或等待结束")
+                job = service.create_identity_batch_job(conn, payload, mode="manual")
+                job_id = int(job["id"])
+        try:
+            return self.launch_identity_batch(job_id)
+        except Exception as exc:
+            with db.session() as conn:
+                service.finalize_identity_batch_pause(conn, job_id, reason="browser_error", message=str(exc))
+            raise
+
+    def launch_identity_batch(self, job_id: int) -> Dict[str, Any]:
+        """启动批量补全后台进程（复用单一浏览器会话，不逐条启动 Chrome）。"""
+        import importlib.util
+        if importlib.util.find_spec("playwright") is None:
+            raise service.ServiceError(f"尚未安装 Playwright，{platform_utils.install_hint_text()}")
+        job_id = int(job_id)
+        with self._lock:
+            self._check_login_closed("real")
+            with db.session() as conn:
+                conn.execute("BEGIN IMMEDIATE")  # 子进程须在父进程登记 PID 后才能领取任务
+                job = service.get_identity_batch_job(conn, job_id, include_items=False)
+                if job["status"] not in ("queued",):
+                    raise service.ServiceError(f"批量补全任务 #{job_id} 当前状态为「{job['status_label']}」，不能启动")
+                active_job = service.get_active_identity_batch_job(conn)
+                if active_job and int(active_job["id"]) != job_id:
+                    raise service.ServiceError(f"已有批量补全任务 #{active_job['id']} 正在进行，请勿重复启动")
+                active_real = conn.execute(
+                    "SELECT id FROM tasks WHERE mode = 'real' AND ("
+                    "status IN ('queued', 'running', 'stopping') "
+                    "OR (status = 'waiting_verification' AND finished_at IS NULL)"
+                    ") LIMIT 1"
+                ).fetchone()
+                if active_real:
+                    raise service.ServiceError(f"真实采集任务 #{active_real['id']} 正在使用浏览器，请等待结束后再批量补全")
+                now_ts = db.now_iso()
+                log_path = LOG_DIR / f"identity-batch-{job_id}.log"
+                log_file = open(log_path, "ab", buffering=0)
+                env = platform_utils.subprocess_env(ROOT)
+                self._clear_batch_control(job_id)
+                try:
+                    proc = subprocess.Popen(
+                        [
+                            sys.executable, "-X", "utf8", "-u", "-m", "collector.douyin_collector",
+                            "--identity-batch", "--job-id", str(job_id),
+                        ],
+                        cwd=str(ROOT), stdout=log_file, stderr=subprocess.STDOUT, env=env,
+                        **platform_utils.popen_kwargs(new_group=True, hide_console=True),
+                    )
+                except Exception:
+                    log_file.close()
+                    service.finalize_identity_batch_pause(conn, job_id, reason="browser_error", message="无法启动批量补全进程")
+                    raise service.ServiceError("无法启动批量补全进程")
+                conn.execute(
+                    "UPDATE identity_batch_jobs SET status = 'running', pid = ?, "
+                    "started_at = CASE WHEN started_at = '' THEN ? ELSE started_at END, "
+                    "updated_at = ?, message = '正在启动批量补全…' WHERE id = ?",
+                    (proc.pid, now_ts, now_ts, job_id),
+                )
+                self._batch_process = proc
+                self._batch_info = {"job_id": job_id, "pid": proc.pid, "started_at": now_ts}
+                log_path_str = str(log_path)
+                threading.Thread(
+                    target=self._watch_batch,
+                    args=(proc, log_file, job_id, log_path_str),
+                    daemon=True,
+                ).start()
+                job_data = service.get_identity_batch_job(conn, job_id)
+        return {"ok": True, "job": job_data}
+
+    def _watch_batch(self, proc: subprocess.Popen, log_file: Any, job_id: int, log_path: str) -> None:
+        code = proc.wait()
+        try:
+            log_file.close()
+        except Exception:
+            pass
+        try:
+            self._finish_batch_process(proc, job_id, code, log_path)
+        except Exception:
+            traceback.print_exc()
+
+    def _finish_batch_process(self, proc: subprocess.Popen, job_id: int, code: int, log_path: str = "") -> Dict[str, Any]:
+        """观察线程和暂停/停止请求可能同时收尾。仅当前进程能收尾一次。"""
+        with self._lock, db.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            job = service.get_identity_batch_job(conn, job_id, include_items=False)
+            if self._batch_process is not proc:
+                return job
+            self._batch_process = None
+            self._batch_info = None
+            if job["pid"] not in (None, proc.pid):
+                return job
+            self._clear_batch_control(job_id)
+            if job["pid"] != proc.pid:
+                return job  # 已正常收尾或已经重新排队
+            if job["status"] == "stopping":
+                return service.finalize_identity_batch_stop(conn, job_id)
+            if job["status"] == "pausing":
+                return service.finalize_identity_batch_pause(conn, job_id, reason="user")
+            if job["status"] == "running":
+                return service.finalize_identity_batch_pause(
+                    conn, job_id, reason="interrupted",
+                    message=f"批量补全进程异常退出（退出码 {code}），已保留断点。日志 {log_path}",
+                )
+            return job
+
+    def _wait_batch_control(self, proc: subprocess.Popen, job_id: int) -> Dict[str, Any]:
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and proc.poll() is None:
+            time.sleep(0.15)
+        if proc.poll() is None:
+            with self._lock:
+                if self._batch_process is proc:
+                    platform_utils.terminate_process_tree(proc, pid=proc.pid, timeout=3.0)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and proc.poll() is None:
+                time.sleep(0.1)
+        code = proc.poll()
+        if code is None:
+            raise service.ServiceError("批量补全进程尚未退出，请稍后刷新任务状态")
+        return self._finish_batch_process(proc, job_id, code)
+
+    def pause_identity_batch(self, job_id: int) -> Dict[str, Any]:
+        job_id = int(job_id)
+        proc: Optional[subprocess.Popen] = None
+        with self._lock:
+            if self._batch_process is not None and self._batch_process.poll() is None:
+                running_job_id = int((self._batch_info or {}).get("job_id") or 0)
+                if running_job_id != job_id:
+                    raise service.ServiceError(
+                        f"批量补全任务 #{job_id} 与当前运行任务不一致（当前运行 #{running_job_id}），禁止操作其他任务进程"
+                    )
+                proc = self._batch_process
+                self._write_batch_control(job_id, "pause")
+                with db.session() as conn:
+                    conn.execute(
+                        "UPDATE identity_batch_jobs SET status = 'pausing', message = '正在暂停，等待当前线索收尾并释放浏览器…', updated_at = ? "
+                        "WHERE id = ? AND status IN ('queued', 'running')",
+                        (db.now_iso(), job_id),
+                    )
+            else:
+                with db.session() as conn:
+                    job = service.get_identity_batch_job(conn, job_id, include_items=False)
+                    status = job["status"]
+                    if status in ("paused", "stopped", "completed", "interrupted"):
+                        return {"ok": True, "job": job}
+                    if status == "pausing":
+                        job = service.finalize_identity_batch_pause(conn, job_id, reason="user")
+                    elif status == "stopping":
+                        job = service.finalize_identity_batch_stop(conn, job_id)
+                    else:
+                        job = service.finalize_identity_batch_pause(conn, job_id, reason="user")
+                    return {"ok": True, "job": job}
+        if proc is not None:
+            job = self._wait_batch_control(proc, job_id)
+        return {"ok": True, "job": job}
+
+    def stop_identity_batch(self, job_id: int) -> Dict[str, Any]:
+        job_id = int(job_id)
+        proc: Optional[subprocess.Popen] = None
+        with self._lock:
+            if self._batch_process is not None and self._batch_process.poll() is None:
+                running_job_id = int((self._batch_info or {}).get("job_id") or 0)
+                if running_job_id != job_id:
+                    raise service.ServiceError(
+                        f"批量补全任务 #{job_id} 与当前运行任务不一致（当前运行 #{running_job_id}），禁止操作其他任务进程"
+                    )
+                proc = self._batch_process
+                self._write_batch_control(job_id, "stop")
+                with db.session() as conn:
+                    conn.execute(
+                        "UPDATE identity_batch_jobs SET status = 'stopping', message = '正在停止并保存断点…', updated_at = ? "
+                        "WHERE id = ? AND status IN ('queued', 'running', 'pausing', 'paused')",
+                        (db.now_iso(), job_id),
+                    )
+            else:
+                with db.session() as conn:
+                    job = service.get_identity_batch_job(conn, job_id, include_items=False)
+                    if job["status"] == "stopped":
+                        return {"ok": True, "job": job}
+                    if job["status"] in ("completed",):
+                        raise service.ServiceError("批量补全任务已完成，无需停止")
+                    job = service.finalize_identity_batch_stop(conn, job_id)
+                    return {"ok": True, "job": job}
+        if proc is not None:
+            job = self._wait_batch_control(proc, job_id)
+        return {"ok": True, "job": job}
+
+    def resume_identity_batch(self, job_id: int) -> Dict[str, Any]:
+        job_id = int(job_id)
+        import importlib.util
+        if importlib.util.find_spec("playwright") is None:
+            raise service.ServiceError(f"尚未安装 Playwright，{platform_utils.install_hint_text()}")
+        with self._lock:
+            self._check_login_closed("real")
+            with db.session() as conn:
+                active_real = conn.execute(
+                    "SELECT id FROM tasks WHERE mode = 'real' AND ("
+                    "status IN ('queued', 'running', 'stopping') "
+                    "OR (status = 'waiting_verification' AND finished_at IS NULL)"
+                    ") LIMIT 1"
+                ).fetchone()
+                if active_real:
+                    raise service.ServiceError(f"真实采集任务 #{active_real['id']} 正在使用浏览器，请等待结束后再继续批量补全")
+                service.resume_identity_batch_job(conn, job_id)
+        try:
+            return self.launch_identity_batch(job_id)
+        except Exception as exc:
+            with db.session() as conn:
+                service.finalize_identity_batch_pause(conn, job_id, reason="browser_error", message=str(exc))
+            raise
+
+    def retry_failed_identity_batch(self, job_id: int) -> Dict[str, Any]:
+        job_id = int(job_id)
+        import importlib.util
+        if importlib.util.find_spec("playwright") is None:
+            raise service.ServiceError(f"尚未安装 Playwright，{platform_utils.install_hint_text()}")
+        with self._lock:
+            self._check_login_closed("real")
+            with db.session() as conn:
+                active_real = conn.execute(
+                    "SELECT id FROM tasks WHERE mode = 'real' AND ("
+                    "status IN ('queued', 'running', 'stopping') "
+                    "OR (status = 'waiting_verification' AND finished_at IS NULL)"
+                    ") LIMIT 1"
+                ).fetchone()
+                if active_real:
+                    raise service.ServiceError(f"真实采集任务 #{active_real['id']} 正在使用浏览器，请等待结束后再重试失败项")
+                service.retry_failed_identity_batch_job(conn, job_id)
+        try:
+            return self.launch_identity_batch(job_id)
+        except Exception as exc:
+            with db.session() as conn:
+                service.finalize_identity_batch_pause(conn, job_id, reason="browser_error", message=str(exc))
+            raise
+
     def shutdown(self) -> None:
         with self._lock:
             entries = list(self._processes.items())
             login_proc = self._login_process
+            lookup_proc = self._lookup_process
+            batch_proc = self._batch_process
+            batch_job_id = (self._batch_info or {}).get("job_id")
         for task_id, (process, log_file) in entries:
             stop_path = platform_utils.stop_flag_path(LOG_DIR, task_id)
             platform_utils.write_stop_flag(stop_path)
@@ -241,6 +729,28 @@ class TaskManager:
                 pass
         if login_proc is not None and login_proc.poll() is None:
             platform_utils.terminate_process_tree(login_proc, timeout=1.5)
+        if lookup_proc is not None and lookup_proc.poll() is None:
+            platform_utils.terminate_process_tree(lookup_proc, timeout=1.5)
+        if batch_proc is not None and batch_proc.poll() is None:
+            if batch_job_id:
+                # 尽量通知批量进程优雅退出，超时后终止，避免占用 Chrome 配置目录
+                try:
+                    self._write_batch_control(int(batch_job_id), "stop")
+                except Exception:
+                    pass
+                deadline = time.time() + 2.0
+                while time.time() < deadline and batch_proc.poll() is None:
+                    time.sleep(0.1)
+            if batch_proc.poll() is None:
+                platform_utils.terminate_process_tree(batch_proc, timeout=1.5)
+            if batch_job_id:
+                self._clear_batch_control(int(batch_job_id))
+        try:
+            with db.session() as conn:
+                service.recover_interrupted_batches(conn)
+                service.recover_interrupted_identity_lookups(conn)
+        except Exception:
+            pass
 
 
 class RadarServer(ThreadingHTTPServer):
@@ -388,6 +898,8 @@ class RadarHandler(BaseHTTPRequestHandler):
                 "chrome_cookies_exists": cookies_path is not None,
                 "chrome_profile_updated_at": profile_updated,
                 "login_window_open": self.manager.is_login_open(),
+                "identity_lookup_open": self.manager.is_lookup_open(),
+                "identity_batch_active": self.manager.is_batch_active(),
                 "data_dir": str(DATA_DIR),
                 "db_path": str(db.DB_PATH),
             })
@@ -403,9 +915,9 @@ class RadarHandler(BaseHTTPRequestHandler):
             filters = self._lead_query(query, for_export=True)
             with db.session() as conn:
                 csv_text = service.export_leads_csv(conn, **filters)
-            filename = f"leads_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
+            ascii_name, utf8_name = self._export_filenames(filters, "csv")
             headers = {
-                "Content-Disposition": f"attachment; filename=\"{filename}\"; filename*=UTF-8''{quote('单招线索_' + filename)}",
+                "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(utf8_name)}",
                 "Cache-Control": "no-store",
             }
             self._send(200, csv_text.encode("utf-8"), "text/csv; charset=utf-8", headers)
@@ -414,9 +926,9 @@ class RadarHandler(BaseHTTPRequestHandler):
             filters = self._lead_query(query, for_export=True)
             with db.session() as conn:
                 workbook = service.export_leads_xlsx(conn, **filters)
-            filename = f"leads_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+            ascii_name, utf8_name = self._export_filenames(filters, "xlsx")
             headers = {
-                "Content-Disposition": f"attachment; filename=\"{filename}\"; filename*=UTF-8''{quote('单招线索_' + filename)}",
+                "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(utf8_name)}",
                 "Cache-Control": "no-store",
             }
             self._send(
@@ -437,6 +949,115 @@ class RadarHandler(BaseHTTPRequestHandler):
             with db.session() as conn:
                 self._json({"ok": True, **service.list_leads(conn, **filters)})
             return
+        if method == "GET" and path == "/api/identity/progress":
+            scope = "all" if query.get("scope") == "all" else "current"
+            limit = self._int_param(query, "failed_limit", 20) or 20
+            blind = query.get("blind") in ("1", "true")
+            with db.session() as conn:
+                data = service.identity_progress(conn, scope=scope, failed_limit=limit, blind=blind)
+                batch_meta = service.list_identity_batch_jobs(conn, limit=1, blind=blind)
+                batch_overview = batch_meta.get("active_job") or batch_meta.get("latest_job")
+            active = self.manager.active_lookup()
+            stale_pending = int(data["summary"].get("pending", 0)) if active is None else 0
+            self._json({
+                "ok": True, **data,
+                "active_lookup": active,
+                "last_lookup": self.manager.last_lookup(),
+                "stale_pending_count": stale_pending,
+                "batch": batch_overview,
+                "batch_process_active": self.manager.is_batch_active(),
+            })
+            return
+        if method == "GET" and path == "/api/identity/batch":
+            blind = query.get("blind") in ("1", "true")
+            with db.session() as conn:
+                limit = self._int_param(query, "limit", 10) or 10
+                data = service.list_identity_batch_jobs(conn, limit=limit, blind=blind)
+                job_id_raw = str(query.get("job_id") or "").strip()
+                detail = None
+                if job_id_raw.isdigit():
+                    detail = service.get_identity_batch_job(conn, int(job_id_raw), blind=blind)
+                elif data.get("active_job"):
+                    detail = service.get_identity_batch_job(conn, int(data["active_job"]["id"]), blind=blind)
+                elif data.get("resumable_job") and (
+                    int(data["resumable_job"]["summary"].get("pending", 0))
+                    + int(data["resumable_job"]["summary"].get("running", 0))
+                    + int(data["resumable_job"]["summary"].get("captcha", 0))
+                    + int(data["resumable_job"]["summary"].get("login_expired", 0))
+                ) > 0:
+                    detail = service.get_identity_batch_job(conn, int(data["resumable_job"]["id"]), blind=blind)
+                elif data.get("latest_job"):
+                    detail = service.get_identity_batch_job(conn, int(data["latest_job"]["id"]), blind=blind)
+            self._json({
+                "ok": True, **data,
+                "job": detail,
+                "process_active": self.manager.is_batch_active(),
+                "active_process": self.manager.active_batch(),
+            })
+            return
+        if method == "POST" and path == "/api/identity/batch/preview":
+            blind = query.get("blind") in ("1", "true") or service._truthy(payload.get("blind"))
+            with db.session() as conn:
+                preview = service.preview_identity_batch(conn, payload, blind=blind)
+            self._json({"ok": True, **preview})
+            return
+        if method == "POST" and path == "/api/identity/batch":
+            blind = query.get("blind") in ("1", "true") or service._truthy(payload.get("blind"))
+            if blind:
+                payload = {**payload, "blind": True}
+            result = self.manager.create_identity_batch(payload)
+            if blind:
+                if isinstance(result.get("job"), dict):
+                    result = {**result, "job": service.mask_identity_batch_payload(result["job"])}
+            self._json(result, HTTPStatus.ACCEPTED)
+            return
+        match = re.fullmatch(r"/api/identity/batch/(\d+)/(pause|resume|stop|retry)", path)
+        if match and method == "POST":
+            job_id = int(match.group(1))
+            action = match.group(2)
+            blind = query.get("blind") in ("1", "true") or service._truthy(payload.get("blind"))
+            if action == "pause":
+                result = self.manager.pause_identity_batch(job_id)
+            elif action == "resume":
+                result = self.manager.resume_identity_batch(job_id)
+            elif action == "stop":
+                result = self.manager.stop_identity_batch(job_id)
+            else:
+                result = self.manager.retry_failed_identity_batch(job_id)
+            if blind and isinstance(result.get("job"), dict):
+                result = {**result, "job": service.mask_identity_batch_payload(result["job"])}
+            self._json(result)
+            return
+        if method == "POST" and path == "/api/identity/recover":
+            if self.manager.is_lookup_open() or self.manager.is_batch_active():
+                raise service.ServiceError("当前有正在执行的补全任务，请等待结束后再恢复失效记录")
+            with db.session() as conn:
+                recovered = service.recover_interrupted_identity_lookups(conn)
+            self._json({"ok": True, "recovered": recovered})
+            return
+        match = re.fullmatch(r"/api/leads/(\d+)/identity/lookup", path)
+        if match and method == "POST":
+            lead_id = int(match.group(1))
+            result = self.manager.launch_identity_lookup(lead_id)
+            if query.get("blind") in ("1", "true"):
+                with db.session() as conn:
+                    result["lead"] = service.get_lead(conn, lead_id, blind=True)
+            self._json(result, HTTPStatus.ACCEPTED)
+            return
+        match = re.fullmatch(r"/api/leads/(\d+)/identity", path)
+        if match:
+            lead_id = int(match.group(1))
+            if method == "GET":
+                with db.session() as conn:
+                    self._json({"ok": True, "identity": service.get_lead_identity(conn, lead_id)})
+                return
+            if method in ("PATCH", "PUT", "POST"):
+                with db.session() as conn:
+                    result = service.update_lead_identity(
+                        conn, lead_id, payload, blind=query.get("blind"),
+                    )
+                self._json({"ok": True, **result})
+                return
         match = re.fullmatch(r"/api/leads/(\d+)/annotation", path)
         if match:
             lead_id = int(match.group(1))
@@ -489,12 +1110,31 @@ class RadarHandler(BaseHTTPRequestHandler):
         if match and method == "POST":
             version_id = int(match.group(1))
             with db.session() as conn:
-                result = service.rollback_scoring_version(conn, version_id)
+                if service._truthy(payload.get("apply_to_leads")):
+                    result = service.apply_scoring_version(conn, version_id)
+                else:
+                    result = service.rollback_scoring_version(conn, version_id)
+            self._json({"ok": True, **result})
+            return
+        match = re.fullmatch(r"/api/scoring/versions/(\d+)/apply", path)
+        if match and method == "POST":
+            version_id = int(match.group(1))
+            with db.session() as conn:
+                result = service.apply_scoring_version(conn, version_id)
+            self._json({"ok": True, **result})
+            return
+        if method == "POST" and path == "/api/scoring/apply":
+            target = payload.get("version_id") or payload.get("version_code") or "v4.0-school"
+            with db.session() as conn:
+                result = service.apply_scoring_version(conn, target)
             self._json({"ok": True, **result})
             return
         if method == "POST" and path == "/api/scoring/rollback-legacy":
             with db.session() as conn:
-                result = service.rollback_scoring_version(conn, "v3-legacy")
+                if service._truthy(payload.get("apply_to_leads")):
+                    result = service.apply_scoring_version(conn, "v3-legacy")
+                else:
+                    result = service.rollback_scoring_version(conn, "v3-legacy")
             self._json({"ok": True, **result})
             return
         if method == "POST" and path == "/api/scoring/evaluate-text":
@@ -568,6 +1208,11 @@ class RadarHandler(BaseHTTPRequestHandler):
                 result = service.purge_leads(conn, ids)
             self._json({"ok": True, **result})
             return
+        if method == "POST" and path == "/api/leads/trash/empty":
+            with db.session() as conn:
+                result = service.empty_trash(conn)
+            self._json({"ok": True, **result})
+            return
         if method == "POST" and path == "/api/leads/bulk":
             ids = payload.get("ids") or []
             if not isinstance(ids, list):
@@ -599,16 +1244,34 @@ class RadarHandler(BaseHTTPRequestHandler):
             return
         if method == "GET" and path == "/api/keywords":
             with db.session() as conn:
-                self._json({"ok": True, "items": service.list_keywords(conn)})
+                items = service.list_keywords(conn)
+                summary = service.keyword_governance_summary(conn, items)
+            self._json({"ok": True, "items": items, "summary": summary})
             return
         if method == "POST" and path == "/api/keywords":
             with db.session() as conn:
                 item = service.add_keyword(conn, payload.get("keyword"), payload.get("priority", 2), payload.get("notes", ""))
             self._json({"ok": True, "item": item}, 201)
             return
+        if method == "POST" and path == "/api/keywords/disable-broad":
+            with db.session() as conn:
+                result = service.disable_broad_keywords(conn)
+            self._json({"ok": True, **result})
+            return
+        if method == "POST" and path == "/api/keywords/apply-school-pack":
+            disable_broad = True if "disable_broad" not in payload else service._truthy(payload.get("disable_broad"))
+            groups = payload.get("groups") if isinstance(payload.get("groups"), list) else None
+            with db.session() as conn:
+                result = service.apply_school_keyword_pack(
+                    conn, disable_broad=disable_broad, groups=groups,
+                )
+            self._json({"ok": True, **result})
+            return
         if method == "GET" and path == "/api/keywords/suggestions":
             with db.session() as conn:
-                self._json({"ok": True, "items": service.keyword_suggestions(conn)})
+                items = service.keyword_suggestions(conn)
+                summary = service.keyword_governance_summary(conn)
+            self._json({"ok": True, "items": items, "summary": summary})
             return
         match = re.fullmatch(r"/api/keywords/(\d+)", path)
         if match:
@@ -623,13 +1286,58 @@ class RadarHandler(BaseHTTPRequestHandler):
                     service.delete_keyword(conn, keyword_id)
                 self._json({"ok": True})
                 return
+        if method == "GET" and path == "/api/watched-videos":
+            with db.session() as conn:
+                items = service.list_watched_videos(conn)
+            self._json({"ok": True, "items": items})
+            return
+        if method == "POST" and path == "/api/watched-videos":
+            raw_input = payload.get("urls") if "urls" in payload else payload.get("raw_input")
+            with db.session() as conn:
+                result = service.add_watched_videos(
+                    conn,
+                    raw_input,
+                    label=str(payload.get("label") or ""),
+                    note=str(payload.get("note") or ""),
+                )
+            self._json({"ok": True, **result}, 201)
+            return
+        if method == "POST" and path == "/api/watched-videos/scan":
+            with db.session() as conn:
+                task_payload = service.build_watchlist_task_payload(conn, payload)
+            task = self.manager.reserve_task(task_payload)
+            if payload.get("auto_start", True):
+                try:
+                    launched = self.manager.launch(task["id"])
+                except Exception:
+                    with db.session() as conn:
+                        service.update_task(conn, task["id"], status="failed", error="任务进程启动失败", finished=True)
+                    raise
+                with db.session() as conn:
+                    task = service.get_task(conn, task["id"])
+                self._json({"ok": True, "task": task, **launched}, 201)
+            else:
+                self._json({"ok": True, "task": task}, 201)
+            return
+        match = re.fullmatch(r"/api/watched-videos/(\d+)", path)
+        if match:
+            watch_id = int(match.group(1))
+            if method == "PATCH":
+                with db.session() as conn:
+                    item = service.update_watched_video(conn, watch_id, payload)
+                self._json({"ok": True, "item": item})
+                return
+            if method == "DELETE":
+                with db.session() as conn:
+                    service.delete_watched_video(conn, watch_id)
+                self._json({"ok": True})
+                return
         if method == "GET" and path == "/api/tasks":
             with db.session() as conn:
                 self._json({"ok": True, "items": service.list_tasks(conn, 60)})
             return
         if method == "POST" and path == "/api/tasks":
-            with db.session() as conn:
-                task = service.create_task(conn, payload)
+            task = self.manager.reserve_task(payload)
             try:
                 launched = self.manager.launch(task["id"])
             except Exception:
@@ -678,15 +1386,10 @@ class RadarHandler(BaseHTTPRequestHandler):
                 self._json(self.manager.stop(task_id))
                 return
             if action == "restart" and method == "POST":
-                with db.session() as conn:
-                    task = service.get_task(conn, task_id)
-                if service.is_task_active(task):
-                    raise service.ServiceError("任务仍在运行，请先停止")
                 self._json(self.manager.restart(task_id))
                 return
             if action == "retry-failed" and method == "POST":
-                with db.session() as conn:
-                    retry_task = service.create_retry_task(conn, task_id)
+                retry_task = self.manager.reserve_task(payload, retry_from=task_id)
                 if payload.get("auto_start", True):
                     try:
                         launched = self.manager.launch(retry_task["id"])
@@ -744,6 +1447,27 @@ class RadarHandler(BaseHTTPRequestHandler):
             return
         self._error("接口不存在", HTTPStatus.NOT_FOUND)
 
+    @staticmethod
+    def _export_filenames(filters: Dict[str, Any], ext: str) -> tuple[str, str]:
+        ts = datetime.now().strftime("%Y%m%d_%H%M")
+        ascii_parts: list[str] = []
+        utf8_parts: list[str] = ["单招线索"]
+        tid = filters.get("task_id")
+        if tid:
+            scope = "all" if filters.get("task_scope") == "all" else "new"
+            ascii_parts.append(f"task{tid}_{scope}")
+            utf8_parts.append(f"任务{tid}_{'全部命中' if scope == 'all' else '仅新增'}")
+        exp_status = filters.get("export_status")
+        if exp_status == "unexported":
+            ascii_parts.append("unexported")
+            utf8_parts.append("未导出")
+        elif exp_status == "exported":
+            ascii_parts.append("exported")
+            utf8_parts.append("已导出")
+        if not ascii_parts:
+            ascii_parts.append("leads")
+        return f"{'_'.join(ascii_parts)}_{ts}.{ext}", f"{'_'.join(utf8_parts)}_{ts}.{ext}"
+
     def _lead_query(self, query: Dict[str, str], for_export: bool = False) -> Dict[str, Any]:
         blind_mode = query.get("blind") in ("1", "true")
         has_contact = query.get("has_contact")
@@ -753,8 +1477,24 @@ class RadarHandler(BaseHTTPRequestHandler):
         if data_mode not in ("real", "demo"):
             data_mode = None
         raw_grade = query.get("grade") or ""
-        valid_grades = [g.strip().upper() for g in raw_grade.split(",") if g.strip().upper() in ("A", "B", "C")]
+        valid_grades = [g.strip().upper() for g in raw_grade.split(",") if g.strip().upper() in ("S", "A", "B", "C")]
         grade_param = ",".join(dict.fromkeys(valid_grades)) if valid_grades else None
+        raw_task_id = self._int_param(query, "task_id")
+        task_id_param = raw_task_id if raw_task_id and raw_task_id > 0 else None
+        raw_task_scope = (query.get("task_scope") or "").strip().lower()
+        task_scope_param = ("all" if raw_task_scope == "all" else "new") if task_id_param else None
+        raw_export_status = (query.get("export_status") or "").strip().lower()
+        export_status_param = raw_export_status if raw_export_status in ("unexported", "exported") else None
+        raw_school_fit = (query.get("school_fit") or "").strip().lower()
+        if raw_school_fit == "recommended":
+            school_fit_param: Optional[str] = "recommended"
+        else:
+            valid_fits = [f.strip() for f in raw_school_fit.split(",") if f.strip() in service.VALID_SCHOOL_FITS]
+            school_fit_param = ",".join(dict.fromkeys(valid_fits)) if valid_fits else None
+        matched_major_param = (query.get("matched_major") or "").strip() or None
+        hide_mismatch_param = query.get("hide_mismatch") if query.get("hide_mismatch") in ("1", "true") else None
+        raw_active_days = self._int_param(query, "active_days")
+        active_days_param = raw_active_days if raw_active_days and raw_active_days > 0 else None
         filters: Dict[str, Any] = {
             "query": query.get("q") or None,
             "grade": grade_param,
@@ -776,11 +1516,30 @@ class RadarHandler(BaseHTTPRequestHandler):
             "annotation_label": (
                 ",".join(keys) if (keys := service._annotation_label_keys(query.get("annotation_label"))) else None
             ),
+            "douyin_id_status": (
+                query.get("douyin_id_status")
+                if query.get("douyin_id_status") in ("has_id", "unfetched", "missing", "pending", "resolved", "manual", "failed")
+                else None
+            ),
+            "douyin_id": query.get("douyin_id") or None,
+            "task_id": task_id_param,
+            "task_scope": task_scope_param,
+            "export_status": export_status_param,
+            "school_fit": school_fit_param,
+            "matched_major": matched_major_param,
+            "hide_mismatch": hide_mismatch_param,
+            "active_days": active_days_param,
+            "blind": "1" if blind_mode else None,
         }
+        if for_export and "mark_exported" in query:
+            filters["mark_exported"] = query.get("mark_exported")
         if blind_mode:
-            # 盲标下自动分级/评分/画像相关筛选一律忽略（列表与导出同样生效），
+            # 盲标下自动分级/评分/画像/本校匹配相关筛选一律忽略（列表与导出同样生效），
             # 防止通过收窄条件反推自动等级；人工标注、关键词、状态等非自动分级筛选保留。
-            for key in ("grade", "min_score", "max_score", "persona", "need_type", "year_tag", "hide_noise", "hide_creator"):
+            for key in (
+                "grade", "min_score", "max_score", "persona", "need_type", "year_tag",
+                "hide_noise", "hide_creator", "school_fit", "matched_major", "hide_mismatch",
+            ):
                 if key in filters:
                     filters[key] = None
         if not for_export:
@@ -789,7 +1548,6 @@ class RadarHandler(BaseHTTPRequestHandler):
                 "sort": query.get("sort") if query.get("sort") in allowed_sorts else "score",
                 "page": self._int_param(query, "page", 1) or 1,
                 "page_size": self._int_param(query, "page_size", 20) or 20,
-                "blind": query.get("blind") if query.get("blind") in ("1", "true") else None,
             })
         return filters
 
@@ -852,6 +1610,8 @@ def main() -> int:
     db.init_db()
     with db.session() as conn:
         interrupted = service.recover_interrupted_tasks(conn)
+        interrupted_lookups = service.recover_interrupted_identity_lookups(conn)
+        interrupted_batches = service.recover_interrupted_batches(conn)
         total_now = conn.execute("SELECT COUNT(*) AS c FROM leads").fetchone()["c"]
         seeded_flag = conn.execute("SELECT value FROM settings WHERE key = 'seeded_demo_once'").fetchone()
         if should_auto_seed and total_now == 0 and seeded_flag is None:

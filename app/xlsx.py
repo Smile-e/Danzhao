@@ -10,6 +10,23 @@ from xml.sax.saxutils import escape
 
 
 _ILLEGAL_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_VALID_HYPERLINK = re.compile(r"^https?://", re.IGNORECASE)
+
+
+class TextCell:
+    """强制按 Excel 文本格式（numFmtId=49 '@' + inlineStr）写入，避免长数字变科学计数法或丢前导零。"""
+
+    def __init__(self, value: Any) -> None:
+        self.value = "" if value is None else str(value)
+
+
+class HyperlinkCell:
+    """写入可直接点击的外部超链接单元格（仅允许 http/https URL）。"""
+
+    def __init__(self, url: str, text: Optional[str] = None) -> None:
+        self.url = (url or "").strip()
+        self.text = self.url if text is None else str(text)
+        self.is_valid = bool(_VALID_HYPERLINK.match(self.url))
 
 
 def _column_letter(index: int) -> str:
@@ -50,16 +67,18 @@ class XlsxBuilder:
             "freeze_header": freeze_header,
         })
 
-    def _sheet_xml(self, sheet: Dict[str, Any]) -> str:
+    def _sheet_xml(self, sheet: Dict[str, Any]) -> tuple[str, List[tuple[str, str, str]]]:
         rows: List[List[Any]] = sheet["rows"]
         max_cols = max((len(row) for row in rows), default=1)
         max_rows = max(len(rows), 1)
         last_col = _column_letter(max_cols)
         dimension = f"A1:{last_col}{max_rows}"
+        hyperlinks: List[tuple[str, str, str]] = []
 
         parts = [
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
-            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">',
             f'<dimension ref="{dimension}"/>',
             '<sheetViews><sheetView workbookViewId="0">',
         ]
@@ -84,8 +103,32 @@ class XlsxBuilder:
             for col_index, value in enumerate(row, start=1):
                 ref = f"{_column_letter(col_index)}{row_index}"
                 if row_index == 1:
-                    style = 1
-                elif isinstance(value, bool):
+                    raw = value.value if isinstance(value, TextCell) else (value.text if isinstance(value, HyperlinkCell) else value)
+                    text = _xml_text("" if raw is None else raw)
+                    parts.append(
+                        f'<c r="{ref}" s="1" t="inlineStr"><is><t xml:space="preserve">{text}</t></is></c>'
+                    )
+                    continue
+                if isinstance(value, HyperlinkCell):
+                    text = _xml_text(value.text)
+                    if value.is_valid:
+                        rel_id = f"rId{len(hyperlinks) + 1}"
+                        hyperlinks.append((ref, rel_id, value.url))
+                        parts.append(
+                            f'<c r="{ref}" s="5" t="inlineStr"><is><t xml:space="preserve">{text}</t></is></c>'
+                        )
+                    else:
+                        parts.append(
+                            f'<c r="{ref}" s="2" t="inlineStr"><is><t xml:space="preserve">{text}</t></is></c>'
+                        )
+                    continue
+                if isinstance(value, TextCell):
+                    text = _xml_text(value.value)
+                    parts.append(
+                        f'<c r="{ref}" s="4" t="inlineStr"><is><t xml:space="preserve">{text}</t></is></c>'
+                    )
+                    continue
+                if isinstance(value, bool):
                     value = "是" if value else "否"
                     style = 2
                 elif isinstance(value, (int, float)):
@@ -103,8 +146,13 @@ class XlsxBuilder:
         parts.append("</sheetData>")
         if sheet["autofilter"] and max_rows >= 1:
             parts.append(f'<autoFilter ref="A1:{last_col}{max_rows}"/>')
+        if hyperlinks:
+            parts.append("<hyperlinks>")
+            for ref, rel_id, _url in hyperlinks:
+                parts.append(f'<hyperlink ref="{ref}" r:id="{rel_id}"/>')
+            parts.append("</hyperlinks>")
         parts.append("</worksheet>")
-        return "".join(parts)
+        return "".join(parts), hyperlinks
 
     def to_bytes(self) -> bytes:
         if not self.sheets:
@@ -188,16 +236,31 @@ class XlsxBuilder:
             )
             archive.writestr("xl/styles.xml", _STYLES_XML)
             for index, sheet in enumerate(self.sheets, start=1):
-                archive.writestr(f"xl/worksheets/sheet{index}.xml", self._sheet_xml(sheet))
+                sheet_xml, hyperlinks = self._sheet_xml(sheet)
+                archive.writestr(f"xl/worksheets/sheet{index}.xml", sheet_xml)
+                if hyperlinks:
+                    rels_xml = (
+                        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                        + "".join(
+                            f'<Relationship Id="{rel_id}" '
+                            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+                            f'''Target="{escape(url, {'"': '&quot;'})}" TargetMode="External"/>'''
+                            for _ref, rel_id, url in hyperlinks
+                        )
+                        + "</Relationships>"
+                    )
+                    archive.writestr(f"xl/worksheets/_rels/sheet{index}.xml.rels", rels_xml)
         return buffer.getvalue()
 
 
 _STYLES_XML = (
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
     '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-    '<fonts count="2">'
+    '<fonts count="3">'
     '<font><sz val="11"/><color rgb="FF243B34"/><name val="Calibri"/><family val="2"/></font>'
     '<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/><family val="2"/></font>'
+    '<font><u/><sz val="11"/><color rgb="FF1D4ED8"/><name val="Calibri"/><family val="2"/></font>'
     "</fonts>"
     '<fills count="3">'
     '<fill><patternFill patternType="none"/></fill>'
@@ -210,7 +273,7 @@ _STYLES_XML = (
     '<top style="thin"><color rgb="FFD9E2DC"/></top><bottom style="thin"><color rgb="FFD9E2DC"/></bottom><diagonal/></border>'
     "</borders>"
     '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
-    '<cellXfs count="4">'
+    '<cellXfs count="6">'
     '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
     '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">'
     '<alignment horizontal="center" vertical="center" wrapText="1"/></xf>'
@@ -218,6 +281,10 @@ _STYLES_XML = (
     '<alignment vertical="top" wrapText="1"/></xf>'
     '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1">'
     '<alignment horizontal="center" vertical="top"/></xf>'
+    '<xf numFmtId="49" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1">'
+    '<alignment vertical="top" wrapText="1"/></xf>'
+    '<xf numFmtId="0" fontId="2" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1">'
+    '<alignment vertical="top" wrapText="1"/></xf>'
     "</cellXfs>"
     '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
     '<dxfs count="0"/>'

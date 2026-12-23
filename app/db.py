@@ -7,6 +7,15 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, List
 
 from .config import DB_PATH
+from .scoring import (
+    DEFAULT_TARGET_SCHOOL_ALIASES,
+    DEFAULT_TARGET_SCHOOL_CITY,
+    DEFAULT_TARGET_SCHOOL_COMPETITORS,
+    DEFAULT_TARGET_SCHOOL_CORE_CITIES,
+    DEFAULT_TARGET_SCHOOL_EXCLUDED_MAJORS,
+    DEFAULT_TARGET_SCHOOL_MAJORS,
+    DEFAULT_TARGET_SCHOOL_NAME,
+)
 
 
 def now_iso() -> str:
@@ -116,6 +125,15 @@ def default_settings() -> Dict[str, Any]:
         "delay_max": 4.2,
         "keep_days": 90,
         "only_target_province": True,
+        "auto_complete_douyin_id": False,
+        "target_school_name": DEFAULT_TARGET_SCHOOL_NAME,
+        "target_school_aliases": DEFAULT_TARGET_SCHOOL_ALIASES,
+        "target_school_city": DEFAULT_TARGET_SCHOOL_CITY,
+        "target_school_core_cities": DEFAULT_TARGET_SCHOOL_CORE_CITIES,
+        "target_school_majors": DEFAULT_TARGET_SCHOOL_MAJORS,
+        "target_school_competitors": DEFAULT_TARGET_SCHOOL_COMPETITORS,
+        "target_school_excluded_majors": DEFAULT_TARGET_SCHOOL_EXCLUDED_MAJORS,
+        "target_school_logo": "",
     }
 
 
@@ -175,6 +193,17 @@ CREATE TABLE IF NOT EXISTS leads (
     data_mode TEXT NOT NULL DEFAULT 'real',
     unique_key TEXT NOT NULL,
     platform_user_id TEXT NOT NULL DEFAULT '',
+    douyin_id TEXT NOT NULL DEFAULT '',
+    douyin_uid TEXT NOT NULL DEFAULT '',
+    sec_uid TEXT NOT NULL DEFAULT '',
+    douyin_id_source TEXT NOT NULL DEFAULT '',
+    douyin_id_status TEXT NOT NULL DEFAULT 'missing',
+    douyin_id_error TEXT NOT NULL DEFAULT '',
+    douyin_id_updated_at TEXT NOT NULL DEFAULT '',
+    douyin_id_checked_at TEXT NOT NULL DEFAULT '',
+    douyin_id_version INTEGER NOT NULL DEFAULT 0,
+    douyin_id_lookup_result TEXT NOT NULL DEFAULT '',
+    douyin_id_lookup_pid INTEGER,
     nickname TEXT NOT NULL,
     avatar_url TEXT NOT NULL DEFAULT '',
     profile_url TEXT NOT NULL DEFAULT '',
@@ -207,6 +236,14 @@ CREATE TABLE IF NOT EXISTS leads (
     last_active_at TEXT NOT NULL DEFAULT '',
     deleted_at TEXT NOT NULL DEFAULT '',
     deleted_reason TEXT NOT NULL DEFAULT '',
+    first_task_id INTEGER,
+    exported_at TEXT NOT NULL DEFAULT '',
+    export_count INTEGER NOT NULL DEFAULT 0,
+    last_export_batch TEXT NOT NULL DEFAULT '',
+    school_fit TEXT NOT NULL DEFAULT 'general',
+    school_fit_reasons_json TEXT NOT NULL DEFAULT '[]',
+    matched_majors_json TEXT NOT NULL DEFAULT '[]',
+    rejects_private INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(platform, data_mode, unique_key)
@@ -272,6 +309,58 @@ CREATE TABLE IF NOT EXISTS scoring_rule_versions (
     created_at TEXT NOT NULL
 );
 
+-- P1-09B 公开抖音号批量补全：后台任务队列与逐条明细（支持暂停/继续/停止/断点续跑/失败重试）
+CREATE TABLE IF NOT EXISTS identity_batch_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL DEFAULT 'manual',
+    scope_type TEXT NOT NULL DEFAULT 'filters',
+    scope_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'queued',
+    pause_reason TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    current_lead_id INTEGER,
+    current_nickname TEXT NOT NULL DEFAULT '',
+    pid INTEGER,
+    source_task_id INTEGER,
+    created_at TEXT NOT NULL,
+    started_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL DEFAULT '',
+    run_version INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS identity_batch_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES identity_batch_jobs(id) ON DELETE CASCADE,
+    lead_id INTEGER NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    grade TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    douyin_id TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL DEFAULT '',
+    run_version INTEGER NOT NULL DEFAULT 0,
+    claim_version INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(job_id, lead_id)
+);
+
+-- 常盯视频清单：持久化本校/竞品高流量抖音视频，支持一键回扫最新评论
+CREATE TABLE IF NOT EXISTS watched_videos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    video_id TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL,
+    unique_key TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL DEFAULT '常盯视频',
+    note TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_scanned_at TEXT NOT NULL DEFAULT '',
+    scan_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_leads_score ON leads(score DESC);
 CREATE INDEX IF NOT EXISTS idx_leads_grade ON leads(grade);
 CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status);
@@ -285,6 +374,9 @@ CREATE INDEX IF NOT EXISTS idx_follow_logs_lead ON follow_logs(lead_id, created_
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_lead_annotations_label ON lead_annotations(label);
 CREATE INDEX IF NOT EXISTS idx_scoring_versions_active ON scoring_rule_versions(is_active, id DESC);
+CREATE INDEX IF NOT EXISTS idx_identity_batch_jobs_status ON identity_batch_jobs(status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_identity_batch_items_job ON identity_batch_items(job_id, position, id);
+CREATE INDEX IF NOT EXISTS idx_identity_batch_items_status ON identity_batch_items(job_id, status);
 """
 
 
@@ -317,6 +409,25 @@ def init_db() -> None:
             ("last_active_at", "last_active_at TEXT NOT NULL DEFAULT ''"),
             ("deleted_at", "deleted_at TEXT NOT NULL DEFAULT ''"),
             ("deleted_reason", "deleted_reason TEXT NOT NULL DEFAULT ''"),
+            ("douyin_id", "douyin_id TEXT NOT NULL DEFAULT ''"),
+            ("douyin_uid", "douyin_uid TEXT NOT NULL DEFAULT ''"),
+            ("sec_uid", "sec_uid TEXT NOT NULL DEFAULT ''"),
+            ("douyin_id_source", "douyin_id_source TEXT NOT NULL DEFAULT ''"),
+            ("douyin_id_status", "douyin_id_status TEXT NOT NULL DEFAULT 'missing'"),
+            ("douyin_id_error", "douyin_id_error TEXT NOT NULL DEFAULT ''"),
+            ("douyin_id_updated_at", "douyin_id_updated_at TEXT NOT NULL DEFAULT ''"),
+            ("douyin_id_checked_at", "douyin_id_checked_at TEXT NOT NULL DEFAULT ''"),
+            ("douyin_id_version", "douyin_id_version INTEGER NOT NULL DEFAULT 0"),
+            ("douyin_id_lookup_result", "douyin_id_lookup_result TEXT NOT NULL DEFAULT ''"),
+            ("douyin_id_lookup_pid", "douyin_id_lookup_pid INTEGER"),
+            ("first_task_id", "first_task_id INTEGER"),
+            ("exported_at", "exported_at TEXT NOT NULL DEFAULT ''"),
+            ("export_count", "export_count INTEGER NOT NULL DEFAULT 0"),
+            ("last_export_batch", "last_export_batch TEXT NOT NULL DEFAULT ''"),
+            ("school_fit", "school_fit TEXT NOT NULL DEFAULT 'general'"),
+            ("school_fit_reasons_json", "school_fit_reasons_json TEXT NOT NULL DEFAULT '[]'"),
+            ("matched_majors_json", "matched_majors_json TEXT NOT NULL DEFAULT '[]'"),
+            ("rejects_private", "rejects_private INTEGER NOT NULL DEFAULT 0"),
         ])
         _ensure_columns(conn, "evidences", [
             ("platform_comment_id", "platform_comment_id TEXT NOT NULL DEFAULT ''"),
@@ -335,6 +446,13 @@ def init_db() -> None:
             ("failed_items_json", "failed_items_json TEXT NOT NULL DEFAULT '[]'"),
             ("parent_task_id", "parent_task_id INTEGER"),
         ])
+        _ensure_columns(conn, "identity_batch_jobs", [
+            ("run_version", "run_version INTEGER NOT NULL DEFAULT 0"),
+        ])
+        _ensure_columns(conn, "identity_batch_items", [
+            ("run_version", "run_version INTEGER NOT NULL DEFAULT 0"),
+            ("claim_version", "claim_version INTEGER NOT NULL DEFAULT 0"),
+        ])
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_persona ON leads(persona)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_need ON leads(need_type)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_year ON leads(year_tag)")
@@ -343,14 +461,31 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_ip_location ON leads(ip_location)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_deleted ON leads(deleted_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_last_active ON leads(last_active_at DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_douyin_id ON leads(douyin_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_sec_uid ON leads(sec_uid)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_douyin_uid ON leads(douyin_uid)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_douyin_id_status ON leads(douyin_id_status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_first_task ON leads(first_task_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_exported_at ON leads(exported_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_school_fit ON leads(school_fit)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_evidences_keyword ON evidences(keyword)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_evidences_video ON evidences(video_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_evidences_task_lead ON evidences(task_id, lead_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_evidences_lead_time ON evidences(lead_id, captured_at DESC)")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_evidences_platform_cid "
             "ON evidences(platform, platform_comment_id)"
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_follow_logs_lead ON follow_logs(lead_id, created_at DESC)")
+        # 幂等回填历史首次采集任务归属（按最早一条带 task_id 的证据）
+        conn.execute(
+            "UPDATE leads SET first_task_id = ("
+            "SELECT e.task_id FROM evidences e "
+            "WHERE e.lead_id = leads.id AND e.task_id IS NOT NULL "
+            "ORDER BY e.captured_at ASC, e.id ASC LIMIT 1"
+            ") WHERE first_task_id IS NULL "
+            "AND EXISTS (SELECT 1 FROM evidences e WHERE e.lead_id = leads.id AND e.task_id IS NOT NULL)"
+        )
         # 幂等回填历史字段（非破坏性）
         conn.execute(
             "UPDATE leads SET platform_user_id = unique_key "
@@ -359,6 +494,38 @@ def init_db() -> None:
             "AND unique_key NOT LIKE 'anon:%' "
             "AND unique_key NOT LIKE 'url:%'"
         )
+        # P1-09A：独立拆分历史 sec_uid / uid，严禁用 sec_uid 或 uid 冒充公开抖音号 douyin_id
+        conn.execute(
+            "UPDATE leads SET sec_uid = platform_user_id "
+            "WHERE sec_uid = '' AND platform_user_id LIKE 'MS4wLjAB%'"
+        )
+        conn.execute(
+            "UPDATE leads SET sec_uid = unique_key "
+            "WHERE sec_uid = '' AND unique_key LIKE 'MS4wLjAB%'"
+        )
+        missing_sec_rows = conn.execute(
+            "SELECT id, profile_url FROM leads WHERE sec_uid = '' AND profile_url LIKE '%/user/MS4wLjAB%'"
+        ).fetchall()
+        for row in missing_sec_rows:
+            purl = str(row["profile_url"] or "")
+            if "/user/" in purl:
+                seg = purl.split("/user/", 1)[1].split("?", 1)[0].split("#", 1)[0].strip("/")
+                if seg.startswith("MS4wLjAB"):
+                    conn.execute("UPDATE leads SET sec_uid = ? WHERE id = ?", (seg, int(row["id"])))
+        conn.execute(
+            "UPDATE leads SET douyin_uid = platform_user_id "
+            "WHERE douyin_uid = '' AND platform_user_id != '' "
+            "AND platform_user_id GLOB '[0-9]*' AND platform_user_id NOT GLOB '*[^0-9]*'"
+        )
+        conn.execute(
+            "UPDATE leads SET profile_url = 'https://' || substr(profile_url, length('https://www.douyin.com//') + 1) "
+            "WHERE profile_url LIKE 'https://www.douyin.com//www.douyin.com/%'"
+        )
+        conn.execute(
+            "UPDATE leads SET profile_url = 'https:' || profile_url "
+            "WHERE profile_url LIKE '//www.douyin.com/user/%'"
+        )
+        conn.execute("UPDATE leads SET douyin_id_status = 'missing' WHERE douyin_id_status = ''")
         conn.execute("UPDATE leads SET last_collected_at = last_seen WHERE last_collected_at = ''")
         # 真实活跃时间严格来源于评论真实发布时间（comment_published_at），禁止用采集时间冒充
         conn.execute(
