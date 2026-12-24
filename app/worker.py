@@ -91,15 +91,20 @@ def main() -> int:
     try:
         if task["mode"] == "demo":
             return run_demo_task(args.task_id)
+        task_platform = str((task.get("config") or {}).get("platform") or "douyin").strip().lower()
         try:
-            from collector.douyin_collector import run_task
+            if task_platform == "xiaohongshu":
+                from collector.xhs_collector import run_task
+            else:
+                from collector.douyin_collector import run_task
         except ModuleNotFoundError as exc:
+            label = "小红书" if task_platform == "xiaohongshu" else "抖音"
             with db.session() as conn:
                 service.update_task(
                     conn, args.task_id, status="failed", finished=True,
                     error=str(exc), failure_reason=str(exc),
                 )
-            print(f"无法加载抖音采集器：{exc}", flush=True)
+            print(f"无法加载{label}采集器：{exc}", flush=True)
             return 1
         try:
             return int(run_task(args.task_id) or 0)

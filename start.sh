@@ -17,6 +17,7 @@ usage() {
   ./start.sh                  启动本地控制台（默认 http://127.0.0.1:8765）
   ./start.sh serve --port 8800  指定端口启动
   ./start.sh login            打开独立 Chrome 窗口登录抖音（保存本地登录状态）
+  ./start.sh login-xhs        打开独立 Chrome 窗口登录小红书（支持 --edition cn|global）
   ./start.sh install-collector  安装/重装真实采集依赖 Playwright
   ./start.sh test             运行自动化测试
   ./start.sh doctor           检查运行环境
@@ -34,6 +35,9 @@ case "$COMMAND" in
     ;;
   login)
     exec "$PY" collector/douyin_collector.py --login
+    ;;
+  login-xhs)
+    exec "$PY" collector/xhs_collector.py --login "$@"
     ;;
   install-collector)
     if [ ! -x ".venv/bin/python" ]; then

@@ -33,7 +33,7 @@ function buildHBarOption(
     tooltip: {
       trigger: 'axis',
       axisPointer: { type: 'shadow' },
-      backgroundColor: '#111827',
+      backgroundColor: 'rgba(29, 29, 31, 0.92)',
       borderWidth: 0,
       textStyle: { color: '#fff', fontSize: 12 },
       formatter: (params: any) => {
@@ -48,22 +48,22 @@ function buildHBarOption(
       data: reversed.map((i) => i.label),
       axisLine: { show: false },
       axisTick: { show: false },
-      axisLabel: { color: '#4b5563', fontSize: 12, width: 88, overflow: 'truncate' },
+      axisLabel: { color: '#6e6e73', fontSize: 12, width: 88, overflow: 'truncate' },
     },
     series: [
       {
         type: 'bar',
-        barWidth: 10,
+        barWidth: 9,
         cursor: 'pointer',
         showBackground: true,
-        backgroundStyle: { color: '#f3f4f6', borderRadius: 4 },
-        label: { show: true, position: 'right', color: '#4b5563', fontSize: 11.5, fontWeight: 500 },
+        backgroundStyle: { color: '#f2f2f7', borderRadius: 99 },
+        label: { show: true, position: 'right', color: '#6e6e73', fontSize: 11.5, fontWeight: 500 },
         data: reversed.map((i) => ({
           value: i.count,
           name: i.label,
           itemStyle: {
-            borderRadius: [0, 4, 4, 0],
-            color: activeValue === i.label ? '#1d4ed8' : '#334155',
+            borderRadius: 99,
+            color: activeValue === i.label ? '#0071e3' : '#1d1d1f',
           },
         })),
       },
@@ -112,15 +112,15 @@ export const AnalyticsDeck: React.FC<AnalyticsDeckProps> = ({
     const b = kpis?.grade_b || 0;
     const c = kpis?.grade_c || 0;
     const data = [
-      ...(s > 0 ? [{ value: s, name: 'S 极高意向', grade: 'S', itemStyle: { color: '#111827' } }] : []),
-      { value: a, name: 'A 高意向', grade: 'A', itemStyle: { color: '#1d4ed8' } },
-      { value: b, name: 'B 可培育', grade: 'B', itemStyle: { color: '#94a3b8' } },
-      { value: c, name: 'C 低意向', grade: 'C', itemStyle: { color: '#e5e7eb' } },
+      ...(s > 0 ? [{ value: s, name: 'S 极高意向', grade: 'S', itemStyle: { color: '#1d1d1f' } }] : []),
+      { value: a, name: 'A 高意向', grade: 'A', itemStyle: { color: '#0071e3' } },
+      { value: b, name: 'B 可培育', grade: 'B', itemStyle: { color: '#8e8e93' } },
+      { value: c, name: 'C 低意向', grade: 'C', itemStyle: { color: '#e5e5ea' } },
     ];
     return {
       tooltip: {
         trigger: 'item',
-        backgroundColor: '#111827',
+        backgroundColor: 'rgba(29, 29, 31, 0.92)',
         borderWidth: 0,
         textStyle: { color: '#fff', fontSize: 12 },
         formatter: '{b}：<b>{c}</b> 条 ({d}%)',
@@ -132,21 +132,21 @@ export const AnalyticsDeck: React.FC<AnalyticsDeckProps> = ({
         itemWidth: 8,
         itemHeight: 8,
         icon: 'circle',
-        textStyle: { color: '#4b5563', fontSize: 12 },
+        textStyle: { color: '#6e6e73', fontSize: 12 },
       },
       series: [
         {
           type: 'pie',
-          radius: ['58%', '78%'],
+          radius: ['60%', '80%'],
           center: ['33%', '50%'],
-          itemStyle: { borderRadius: 2, borderColor: '#fff', borderWidth: 2 },
+          itemStyle: { borderRadius: 4, borderColor: '#fff', borderWidth: 2 },
           label: {
             show: true,
             position: 'center',
             formatter: `{num|${saPct}%}\n{sub|S+A 占比}`,
             rich: {
-              num: { fontSize: 17, fontWeight: 600, color: '#111827', lineHeight: 22 },
-              sub: { fontSize: 11, color: '#6b7280', lineHeight: 16 },
+              num: { fontSize: 17, fontWeight: 600, color: '#1d1d1f', lineHeight: 22 },
+              sub: { fontSize: 11, color: '#86868b', lineHeight: 16 },
             },
           },
           data,

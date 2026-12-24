@@ -55,6 +55,11 @@ from .xlsx import HyperlinkCell, TextCell, XlsxBuilder
 VALID_STATUSES = ["new", "contacted", "following", "converted", "invalid"]
 VALID_MODES = ["real", "demo"]
 VALID_TASK_MODES = ["real", "demo"]
+VALID_PLATFORMS = ("douyin", "xiaohongshu")
+PLATFORM_LABELS = {"douyin": "抖音", "xiaohongshu": "小红书"}
+VALID_XHS_EDITIONS = ("cn", "global")
+VALID_DM_STATUSES = ("unknown", "open", "restricted")
+DM_STATUS_LABELS = {"unknown": "未检测", "open": "可私信", "restricted": "关私信/受限"}
 ACTIVE_TASK_STATUSES = ("queued", "running", "stopping")
 TERMINAL_TASK_STATUSES = [
     "completed",
@@ -345,14 +350,16 @@ def _normalize_record(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     text = _clean_text(record.get("text") or record.get("content") or record.get("comment"), 1500)
     if not text:
         return None
+    platform = _clean_text(record.get("platform") or "douyin", 20).lower()
+    if platform not in VALID_PLATFORMS:
+        platform = "douyin"
     nickname = _clean_text(record.get("nickname") or record.get("author_name") or record.get("author"), 80)
     if not nickname:
-        nickname = "抖音用户"
-    platform = _clean_text(record.get("platform") or "douyin", 20)
+        nickname = "小红书用户" if platform == "xiaohongshu" else "抖音用户"
     data_mode = _clean_text(record.get("data_mode") or "real", 10)
     if data_mode not in VALID_MODES:
         data_mode = "real"
-    # 优先使用稳定平台用户 ID：sec_uid > uid > platform_user_id > author_id > 主页链接中的 /user/<id>
+    # 优先使用稳定平台用户 ID：sec_uid > uid > platform_user_id > author_id > 主页链接中的 /user/<id> 或 /user/profile/<id>
     sec_uid_val = _clean_text(record.get("sec_uid"), 160)
     uid_val = _clean_text(record.get("uid"), 160)
     puid_val = _clean_text(record.get("platform_user_id"), 160)
@@ -360,41 +367,52 @@ def _normalize_record(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     author_id = sec_uid_val or uid_val or puid_val or aid_val
     profile_url = normalize_profile_url(_clean_text(record.get("profile_url") or record.get("author_url"), 500))
     url_uid = ""
-    if "/user/" in profile_url:
+    if "/user/profile/" in profile_url:
+        url_uid = profile_url.split("/user/profile/", 1)[1].split("?", 1)[0].split("#", 1)[0].strip("/")
+    elif "/user/" in profile_url:
         url_uid = profile_url.split("/user/", 1)[1].split("?", 1)[0].split("#", 1)[0].strip("/")
     if not author_id and url_uid:
         author_id = url_uid
     alt_user_ids = list(dict.fromkeys(
         val for val in (sec_uid_val, uid_val, puid_val, aid_val, url_uid) if val
     ))
-    # 独立存储 sec_uid / uid / 公开抖音号；严禁将 douyin_id/unique_id/short_id 写入 unique_key 或 alt_user_ids
-    sec_uid_clean = sec_uid_val or (url_uid if url_uid.startswith("MS4wLjAB") else "")
-    douyin_uid_clean = _clean_text(record.get("douyin_uid") or uid_val, 160)
-    if douyin_uid_clean.upper().startswith("MS4WLJAB"):
+    if platform == "xiaohongshu":
+        sec_uid_clean = ""
         douyin_uid_clean = ""
-    douyin_id_clean = normalize_douyin_id(
-        raw=record.get("douyin_id"),
-        unique_id=record.get("unique_id"),
-        short_id=record.get("short_id"),
-        sec_uid=sec_uid_clean or sec_uid_val,
-        uid=douyin_uid_clean or uid_val,
-    )
-    raw_source = _clean_text(record.get("douyin_id_source"), 32)
-    if douyin_id_clean:
-        if raw_source in DOUYIN_ID_SOURCE_LABELS and raw_source:
-            douyin_id_source = raw_source
-        elif _clean_text(record.get("source"), 40) == "douyin_collector":
-            douyin_id_source = "comment_api"
-        else:
-            douyin_id_source = "import"
-    else:
+        douyin_id_clean = ""
         douyin_id_source = ""
+    else:
+        # 独立存储 sec_uid / uid / 公开抖音号；严禁将 douyin_id/unique_id/short_id 写入 unique_key 或 alt_user_ids
+        sec_uid_clean = sec_uid_val or (url_uid if url_uid.startswith("MS4wLjAB") else "")
+        douyin_uid_clean = _clean_text(record.get("douyin_uid") or uid_val, 160)
+        if douyin_uid_clean.upper().startswith("MS4WLJAB"):
+            douyin_uid_clean = ""
+        douyin_id_clean = normalize_douyin_id(
+            raw=record.get("douyin_id"),
+            unique_id=record.get("unique_id"),
+            short_id=record.get("short_id"),
+            sec_uid=sec_uid_clean or sec_uid_val,
+            uid=douyin_uid_clean or uid_val,
+        )
+        raw_source = _clean_text(record.get("douyin_id_source"), 32)
+        if douyin_id_clean:
+            if raw_source in DOUYIN_ID_SOURCE_LABELS and raw_source:
+                douyin_id_source = raw_source
+            elif _clean_text(record.get("source"), 40) == "douyin_collector":
+                douyin_id_source = "comment_api"
+            else:
+                douyin_id_source = "import"
+        else:
+            douyin_id_source = ""
     raw_region = _clean_text(record.get("ip_location") or record.get("author_region") or record.get("ip_label") or record.get("region"), 40)
     ip_location = normalize_ip_location(raw_region)
-    video_id = _clean_text(record.get("video_id") or record.get("aweme_id"), 80)
-    video_url = _clean_text(record.get("video_url"), 500)
+    video_id = _clean_text(record.get("video_id") or record.get("aweme_id") or record.get("note_id"), 80)
+    video_url = _clean_text(record.get("video_url") or record.get("note_url"), 500)
     if not video_url and video_id and data_mode != "demo":
-        video_url = f"https://www.douyin.com/video/{video_id}"
+        if platform == "xiaohongshu":
+            video_url = f"https://www.xiaohongshu.com/explore/{video_id}"
+        else:
+            video_url = f"https://www.douyin.com/video/{video_id}"
     raw_cid = _clean_text(
         record.get("platform_comment_id") or record.get("comment_id") or record.get("cid") or record.get("_comment_id"),
         100,
@@ -420,7 +438,7 @@ def _normalize_record(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     raw = {
         key: value
         for key, value in record.items()
-        if key in ("source", "task_id", "reply_to", "video_id", "keyword", "is_creator", "source_url")
+        if key in ("source", "task_id", "reply_to", "video_id", "keyword", "is_creator", "source_url", "note_region_hint")
     }
     if platform_comment_id:
         fingerprint = _fingerprint([platform, data_mode, "cid", platform_comment_id])
@@ -513,6 +531,12 @@ def _rescore_lead(
         tags.append("留联系方式")
     ip_location = result.get("ip_location") or normalize_ip_location(lead["ip_location"] or "")
     mentioned_region = result.get("mentioned_region") or ""
+    if not mentioned_region and str(lead["platform"] or "") == "xiaohongshu":
+        for ev in evidences:
+            hint = _clean_text(_parse_json(ev.get("raw_json"), {}).get("note_region_hint"), 20)
+            if hint:
+                mentioned_region = hint
+                break
     college_region = result.get("college_region") or ""
     # region 严格保持与真实 IP 属地一致，不再被评论提及地域覆盖
     region = ip_location
@@ -682,8 +706,19 @@ def ingest_records(
             and item["data_mode"] == "real"
             and not region_matches_province(item["author_region"], str(settings.get("province", "湖南")))
         ):
-            stats["filtered_region"] += 1
-            continue
+            target_prov = str(settings.get("province", "湖南"))
+            xhs_fallback_ok = False
+            if (
+                item["platform"] == "xiaohongshu"
+                and not item["author_region"]
+                and settings.get("xhs_allow_text_region_fallback", True)
+            ):
+                hint_prov = _clean_text(raw_record.get("note_region_hint"), 20)
+                if hint_prov.startswith(target_prov) or target_prov in (item.get("text") or "") or target_prov in (item.get("video_title") or ""):
+                    xhs_fallback_ok = True
+            if not xhs_fallback_ok:
+                stats["filtered_region"] += 1
+                continue
         if age_cutoff is not None and item["data_mode"] == "real":
             pub_dt = _parse_iso_dt(item.get("comment_published_at"))
             if pub_dt is not None and pub_dt < age_cutoff:
@@ -983,10 +1018,15 @@ def _truthy(value: Any) -> bool:
 
 
 def _province_scope_sql(settings: Dict[str, Any], alias: str = "l") -> Tuple[str, List[Any]]:
-    """统一的目标省份过滤条件：仅依据真实 IP 属地（ip_location），确保列表、统计与导出完全一致。"""
+    """统一的目标省份过滤条件：抖音与大陆小红书严格按真实 IP 属地；海外小红书缺 IP 时可按文本地域兜底。"""
     province = str(settings.get("province") or "湖南")
     only_ip = bool(settings.get("only_target_province", True))
     if only_ip:
+        if bool(settings.get("xhs_allow_text_region_fallback", True)):
+            return (
+                f"({alias}.data_mode = 'demo' OR {alias}.ip_location LIKE ? "
+                f"OR ({alias}.platform = 'xiaohongshu' AND {alias}.ip_location = '' AND {alias}.mentioned_region LIKE ?))"
+            ), [f"{province}%", f"{province}%"]
         return f"({alias}.data_mode = 'demo' OR {alias}.ip_location LIKE ?)", [f"{province}%"]
     return "1 = 1", []
 
@@ -999,12 +1039,14 @@ def _lead_filters(
     keyword: Optional[str] = None,
     has_contact: Optional[str] = None,
     data_mode: Optional[str] = None,
+    platform: Optional[str] = None,
     min_score: Optional[int] = None,
     max_score: Optional[int] = None,
     persona: Optional[str] = None,
     need_type: Optional[str] = None,
     year_tag: Optional[str] = None,
     ip_province: Optional[str] = None,
+    xhs_text_fallback: bool = True,
     hide_noise: Optional[Any] = None,
     hide_creator: Optional[Any] = None,
     due_follow: Optional[Any] = None,
@@ -1020,6 +1062,8 @@ def _lead_filters(
     school_fit: Optional[str] = None,
     matched_major: Optional[str] = None,
     hide_mismatch: Optional[Any] = None,
+    dm_status: Optional[str] = None,
+    hide_dm_restricted: Optional[Any] = None,
     active_days: Optional[Any] = None,
 ) -> Tuple[str, List[Any]]:
     if _truthy(blind):
@@ -1107,8 +1151,18 @@ def _lead_filters(
         clauses.append("l.year_tag = ?")
         params.append(year_tag)
     if ip_province and not _truthy(deleted):
-        clauses.append("(l.data_mode = 'demo' OR l.ip_location LIKE ?)")
-        params.append(f"{ip_province}%")
+        if xhs_text_fallback:
+            clauses.append(
+                "(l.data_mode = 'demo' OR l.ip_location LIKE ? "
+                "OR (l.platform = 'xiaohongshu' AND l.ip_location = '' AND l.mentioned_region LIKE ?))"
+            )
+            params.extend([f"{ip_province}%", f"{ip_province}%"])
+        else:
+            clauses.append("(l.data_mode = 'demo' OR l.ip_location LIKE ?)")
+            params.append(f"{ip_province}%")
+    if platform and str(platform).strip().lower() in VALID_PLATFORMS:
+        clauses.append("l.platform = ?")
+        params.append(str(platform).strip().lower())
     if _truthy(hide_noise):
         clauses.append("l.is_noise = 0")
     if _truthy(hide_creator):
@@ -1185,6 +1239,12 @@ def _lead_filters(
         params.append(f'%"{_escape_like(major_filter)}"%')
     if _truthy(hide_mismatch):
         clauses.append("l.school_fit != 'mismatch'")
+    raw_dm = str(dm_status or "").strip().lower()
+    if raw_dm in VALID_DM_STATUSES:
+        clauses.append("COALESCE(NULLIF(l.dm_status, ''), 'unknown') = ?")
+        params.append(raw_dm)
+    if _truthy(hide_dm_restricted):
+        clauses.append("COALESCE(NULLIF(l.dm_status, ''), 'unknown') != 'restricted'")
     if active_days not in (None, ""):
         try:
             days_val = int(active_days)
@@ -1199,6 +1259,8 @@ def _lead_filters(
 
 def _serialize_lead(row: sqlite3.Row, with_latest: bool = True) -> Dict[str, Any]:
     item = dict(row)
+    item["platform"] = str(item.get("platform") or "douyin")
+    item["platform_label"] = PLATFORM_LABELS.get(item["platform"], item["platform"])
     item["contact"] = _parse_json(item.pop("contact_json", "{}"), {"phones": [], "wechat": [], "qq": []})
     item["manual_contact"] = _parse_json(item.pop("manual_contact_json", "{}"), {"phones": [], "wechat": [], "qq": []})
     item["signals"] = _parse_json(item.pop("signals_json", "[]"), [])
@@ -1211,6 +1273,13 @@ def _serialize_lead(row: sqlite3.Row, with_latest: bool = True) -> Dict[str, Any
     item["school_fit_reasons"] = _parse_json(item.pop("school_fit_reasons_json", "[]"), [])
     item["matched_majors"] = _parse_json(item.pop("matched_majors_json", "[]"), [])
     item["rejects_private"] = bool(item.get("rejects_private"))
+    raw_dm = str(item.get("dm_status") or "unknown").strip().lower()
+    if raw_dm not in VALID_DM_STATUSES:
+        raw_dm = "unknown"
+    item["dm_status"] = raw_dm
+    item["dm_status_label"] = DM_STATUS_LABELS.get(raw_dm, DM_STATUS_LABELS["unknown"])
+    item["dm_status_source"] = str(item.get("dm_status_source") or "")
+    item["dm_status_note"] = str(item.get("dm_status_note") or "")
     item["advice"] = NEED_ADVICE.get(item.get("need_type") or "其他", NEED_ADVICE["其他"])
     item["is_creator"] = bool(item.get("is_creator"))
     item["manual_creator"] = None if item.get("manual_creator") is None else bool(item["manual_creator"])
@@ -1281,6 +1350,7 @@ def list_leads(
     keyword: Optional[str] = None,
     has_contact: Optional[str] = None,
     data_mode: Optional[str] = None,
+    platform: Optional[str] = None,
     min_score: Optional[int] = None,
     persona: Optional[str] = None,
     need_type: Optional[str] = None,
@@ -1303,24 +1373,28 @@ def list_leads(
     school_fit: Optional[str] = None,
     matched_major: Optional[str] = None,
     hide_mismatch: Optional[Any] = None,
+    dm_status: Optional[str] = None,
+    hide_dm_restricted: Optional[Any] = None,
     active_days: Optional[Any] = None,
 ) -> Dict[str, Any]:
     settings = db.get_settings(conn)
     is_blind = _truthy(blind)
     where, params = _lead_filters(
         query=query, grade=grade, status=status, region=region, keyword=keyword,
-        has_contact=has_contact, data_mode=data_mode, min_score=min_score,
+        has_contact=has_contact, data_mode=data_mode, platform=platform, min_score=min_score,
         persona=persona, need_type=need_type, year_tag=year_tag,
         hide_noise=hide_noise, hide_creator=hide_creator, due_follow=due_follow,
         deleted=deleted, annotation=annotation, annotation_label=annotation_label,
         blind=is_blind, douyin_id_status=douyin_id_status, douyin_id=douyin_id,
         task_id=task_id, task_scope=task_scope, export_status=export_status,
         school_fit=school_fit, matched_major=matched_major, hide_mismatch=hide_mismatch,
+        dm_status=dm_status, hide_dm_restricted=hide_dm_restricted,
         active_days=active_days,
         ip_province=(
             str(settings.get("province") or "湖南")
             if settings.get("only_target_province", True) else None
         ),
+        xhs_text_fallback=bool(settings.get("xhs_allow_text_region_fallback", True)),
     )
     order = {
         "score": "l.score DESC, CASE WHEN l.last_active_at = '' THEN 1 ELSE 0 END ASC, l.last_active_at DESC, l.last_collected_at DESC",
@@ -1455,8 +1529,26 @@ def update_lead(conn: sqlite3.Connection, lead_id: int, changes: Dict[str, Any])
             (mc_val, _now(), lead_id),
         )
         needs_rescore = True
+    dm_changed_note = ""
+    if "dm_status" in changes:
+        new_dm = str(changes["dm_status"] or "unknown").strip().lower()
+        if new_dm not in VALID_DM_STATUSES:
+            raise ServiceError("无效的私信可达状态")
+        old_dm = str(existing["dm_status"] or "unknown").strip().lower()
+        dm_note_val = _clean_text(changes.get("dm_status_note"), 120) if "dm_status_note" in changes else (
+            "人工标记关私信/需互关" if new_dm == "restricted" else ("人工确认可私信" if new_dm == "open" else "")
+        )
+        dm_src = "" if new_dm == "unknown" else "manual"
+        conn.execute(
+            "UPDATE leads SET dm_status = ?, dm_status_source = ?, dm_status_note = ?, updated_at = ? WHERE id = ?",
+            (new_dm, dm_src, dm_note_val, _now(), lead_id),
+        )
+        if new_dm != old_dm:
+            dm_changed_note = f"私信状态：{DM_STATUS_LABELS.get(old_dm, old_dm)} → {DM_STATUS_LABELS.get(new_dm, new_dm)}"
 
     explicit_log = _clean_text(changes.get("follow_log"), 500) if "follow_log" in changes else ""
+    if dm_changed_note and not explicit_log:
+        explicit_log = dm_changed_note
     status_changed = new_status != old_status
     note_changed = ("note" in changes) and (new_note != old_note)
     next_changed = ("next_follow_at" in changes) and (new_next != old_next)
@@ -1829,6 +1921,8 @@ def apply_identity_lookup_result(
     actual_profile_url: str = "",
     dom_only: bool = False,
     result_code: str = "",
+    dm_status: str = "",
+    dm_status_note: str = "",
 ) -> Dict[str, Any]:
     """写入单条主页查询结果：严格执行人工优先、请求版本并发保护、正向身份核验。
     绝不改变 unique_key、评分、跟进或标注。
@@ -1921,6 +2015,20 @@ def apply_identity_lookup_result(
         except ServiceError as exc:
             identity_error = str(exc)
 
+    clean_dm = str(dm_status or "").strip().lower()
+    if clean_dm not in ("open", "restricted"):
+        clean_dm = ""
+    clean_dm_note = _clean_text(dm_status_note, 120)
+
+    def _apply_auto_dm_status() -> None:
+        if not clean_dm:
+            return
+        conn.execute(
+            "UPDATE leads SET dm_status = ?, dm_status_source = 'profile_check', dm_status_note = ?, updated_at = ? "
+            "WHERE id = ? AND dm_status_source != 'manual'",
+            (clean_dm, clean_dm_note, now_ts, int(lead_id)),
+        )
+
     if cleaned_did and not identity_error:
         cursor = conn.execute(
             "UPDATE leads SET "
@@ -1944,6 +2052,7 @@ def apply_identity_lookup_result(
                 "result": "stale", "lead_id": int(lead_id),
                 "error": "检测到更新的人工修改或并发请求，已丢弃本次自动结果",
             }
+        _apply_auto_dm_status()
         return {"ok": True, "result": "ok", "douyin_id": cleaned_did, "source": clean_source, "lead_id": int(lead_id)}
 
     clean_error = identity_error or _clean_text(error, 300) or "主页未返回可搜索的公开抖音号"
@@ -1978,6 +2087,8 @@ def apply_identity_lookup_result(
             "result": "stale", "lead_id": int(lead_id),
             "error": "检测到更新的人工修改或并发请求，未覆盖当前状态",
         }
+    if not identity_error and final_result_code in ("private", "deleted", "banned", "unavailable", "not_public"):
+        _apply_auto_dm_status()
     return {"ok": False, "result": final_result_code, "error": clean_error, "lead_id": int(lead_id)}
 
 
@@ -2014,20 +2125,20 @@ def identity_progress(
     *,
     blind: bool = False,
 ) -> Dict[str, Any]:
-    """统计历史真实线索的公开抖音号获取进度、细分状态、失败原因列表与待补全情况。"""
+    """统计历史真实抖音线索的公开抖音号获取进度、细分状态、失败原因列表与待补全情况。"""
     settings = db.get_settings(conn)
     if scope == "all":
-        where = "l.deleted_at = '' AND l.data_mode = 'real'"
+        where = "l.deleted_at = '' AND l.data_mode = 'real' AND l.platform = 'douyin'"
         params: List[Any] = []
-        scope_label = "全部未删真实线索"
+        scope_label = "全部未删抖音真实线索"
     else:
         prov_sql, prov_params = _province_scope_sql(settings, "l")
-        where = f"l.deleted_at = '' AND l.data_mode = 'real' AND {prov_sql}"
+        where = f"l.deleted_at = '' AND l.data_mode = 'real' AND l.platform = 'douyin' AND {prov_sql}"
         params = list(prov_params)
         scope_label = (
-            f"{settings.get('province', '湖南')}真实线索"
+            f"{settings.get('province', '湖南')}抖音真实线索"
             if settings.get("only_target_province", True)
-            else "全部未删真实线索"
+            else "全部未删抖音真实线索"
         )
     failure_marks = ",".join("?" for _ in DOUYIN_LOOKUP_FAILURE_CODES)
     failure_params = list(DOUYIN_LOOKUP_FAILURE_CODES)
@@ -2167,6 +2278,8 @@ def _identity_skip_reason(row: sqlite3.Row) -> str:
     """返回线索不能进入自动补全的原因；空字符串表示可补全。"""
     if str(row["deleted_at"] or ""):
         return "回收站线索"
+    if str(row["platform"] or "douyin") != "douyin":
+        return "非抖音线索（无需补全抖音号）"
     if str(row["data_mode"] or "") != "real":
         return "演示线索"
     if str(row["douyin_id_status"] or "") == "pending":
@@ -2199,7 +2312,7 @@ def _identity_batch_scope_rows(
     province = str(settings.get("province") or "湖南")
     only_province = bool(settings.get("only_target_province", True))
     prov_sql, prov_params = _province_scope_sql(settings, "l")
-    clauses: List[str] = ["l.deleted_at = ''", "l.data_mode = 'real'"]
+    clauses: List[str] = ["l.deleted_at = ''", "l.data_mode = 'real'", "l.platform = 'douyin'"]
     params: List[Any] = []
 
     if scope_type == "ids":
@@ -2274,6 +2387,8 @@ def _identity_batch_scope_rows(
             school_fit=f.get("school_fit") or None,
             matched_major=f.get("matched_major") or None,
             hide_mismatch=f.get("hide_mismatch") if f.get("hide_mismatch") in ("1", "true", True, 1) else None,
+            dm_status=f.get("dm_status") or None,
+            hide_dm_restricted=f.get("hide_dm_restricted") if f.get("hide_dm_restricted") in ("1", "true", True, 1) else None,
             active_days=f.get("active_days") or None,
             blind=blind,
         )
@@ -2285,7 +2400,7 @@ def _identity_batch_scope_rows(
             params.extend(prov_params)
 
     order = (
-        "CASE l.grade WHEN 'A' THEN 0 WHEN 'B' THEN 1 WHEN 'C' THEN 2 ELSE 3 END, "
+        "CASE l.grade WHEN 'S' THEN 0 WHEN 'A' THEN 1 WHEN 'B' THEN 2 WHEN 'C' THEN 3 ELSE 4 END, "
         "CASE WHEN l.douyin_id_checked_at = '' THEN 0 ELSE 1 END, "
         "l.score DESC, l.id ASC"
     )
@@ -2332,6 +2447,7 @@ def preview_identity_batch(
     eligible = 0
     skip_reasons: Dict[str, int] = {}
     grade_counts = {"A": 0, "B": 0, "C": 0}
+    s_count = 0
     for row in rows:
         reason = _identity_skip_reason(row)
         if reason:
@@ -2339,8 +2455,12 @@ def preview_identity_batch(
             continue
         eligible += 1
         grade = str(row["grade"] or "")
-        if grade in grade_counts:
+        if grade == "S":
+            s_count += 1
+        elif grade in grade_counts:
             grade_counts[grade] += 1
+    if s_count > 0:
+        grade_counts = {"S": s_count, **grade_counts}
     result = {
         "scope_type": scope_type,
         "scope_label": IDENTITY_BATCH_SCOPE_LABELS.get(scope_type, scope_type),
@@ -2354,7 +2474,7 @@ def preview_identity_batch(
         result["blind"] = True
     else:
         result["grade_counts"] = grade_counts
-        result["priority"] = "A → B → C"
+        result["priority"] = "S → A → B → C"
     return result
 
 
@@ -2468,13 +2588,18 @@ def _identity_batch_summary(conn: sqlite3.Connection, job_id: int) -> Dict[str, 
     failed_total = sum(counts.get(code, 0) for code in IDENTITY_BATCH_ITEM_FAILURE_CODES)
     retryable = sum(counts.get(code, 0) for code in IDENTITY_BATCH_RETRYABLE_ITEM_CODES)
     grade_counts = {"A": 0, "B": 0, "C": 0}
+    s_count = 0
     for row in conn.execute(
         "SELECT grade, COUNT(*) AS c FROM identity_batch_items WHERE job_id = ? AND status != 'skipped' GROUP BY grade",
         (int(job_id),),
     ):
         grade_key = str(row["grade"] or "")
-        if grade_key in grade_counts:
+        if grade_key == "S":
+            s_count += int(row["c"] or 0)
+        elif grade_key in grade_counts:
             grade_counts[grade_key] = int(row["c"] or 0)
+    if s_count > 0:
+        grade_counts = {"S": s_count, **grade_counts}
     result_breakdown = [
         {
             "code": code,
@@ -2735,6 +2860,8 @@ def complete_identity_batch_item(
     actual_profile_url: str = "",
     dom_only: bool = False,
     result_code: str = "failed",
+    dm_status: str = "",
+    dm_status_note: str = "",
 ) -> Dict[str, Any]:
     """写入单条补全结果并同步批量明细状态。失败绝不写入任何身份字段。
     执行轮次/领取版本校验：旧轮次迟到响应不得覆盖新一轮明细、当前线索与进度。
@@ -2767,6 +2894,7 @@ def complete_identity_batch_item(
         source=source, error=error, expected_version=int(expected_version),
         actual_profile_url=actual_profile_url, dom_only=dom_only,
         result_code=result_code,
+        dm_status=dm_status, dm_status_note=dm_status_note,
     )
     now_ts = _now()
     if res.get("ok"):
@@ -3121,6 +3249,20 @@ def bulk_leads(conn: sqlite3.Connection, ids: List[int], action: str, value: Any
         return set_leads_export_status(conn, clean_ids, True, str(value or ""))
     if action == "reset_exported":
         return set_leads_export_status(conn, clean_ids, False)
+    if action == "set_exported":
+        return set_leads_export_status(conn, clean_ids, bool(value))
+    if action == "dm_status" and str(value or "").strip().lower() in VALID_DM_STATUSES:
+        new_dm = str(value).strip().lower()
+        dm_src = "" if new_dm == "unknown" else "manual"
+        dm_note = "批量标记关私信/需互关" if new_dm == "restricted" else ("批量确认可私信" if new_dm == "open" else "")
+        marks = ",".join("?" for _ in clean_ids)
+        now = _now()
+        cursor = conn.execute(
+            f"UPDATE leads SET dm_status = ?, dm_status_source = ?, dm_status_note = ?, updated_at = ? "
+            f"WHERE id IN ({marks}) AND deleted_at = ''",
+            [new_dm, dm_src, dm_note, now] + clean_ids,
+        )
+        return {"affected": cursor.rowcount}
     if action == "status" and value in VALID_STATUSES:
         marks = ",".join("?" for _ in clean_ids)
         rows = conn.execute(
@@ -3291,7 +3433,7 @@ def _export_rows(conn: sqlite3.Connection, filters: Dict[str, Any]):
     where, params = _lead_filters(
         query=filters.get("query"), grade=filters.get("grade"), status=filters.get("status"),
         region=filters.get("region"), keyword=filters.get("keyword"), has_contact=filters.get("has_contact"),
-        data_mode=filters.get("data_mode"), min_score=filters.get("min_score"),
+        data_mode=filters.get("data_mode"), platform=filters.get("platform"), min_score=filters.get("min_score"),
         persona=filters.get("persona"), need_type=filters.get("need_type"), year_tag=filters.get("year_tag"),
         hide_noise=filters.get("hide_noise"), hide_creator=filters.get("hide_creator"),
         due_follow=filters.get("due_follow"),
@@ -3305,11 +3447,14 @@ def _export_rows(conn: sqlite3.Connection, filters: Dict[str, Any]):
         school_fit=filters.get("school_fit"),
         matched_major=filters.get("matched_major"),
         hide_mismatch=filters.get("hide_mismatch"),
+        dm_status=filters.get("dm_status"),
+        hide_dm_restricted=filters.get("hide_dm_restricted"),
         active_days=filters.get("active_days"),
         ip_province=(
             str(settings.get("province") or "湖南")
             if settings.get("only_target_province", True) else None
         ),
+        xhs_text_fallback=bool(settings.get("xhs_allow_text_region_fallback", True)),
     )
     order_sql = (
         "l.id DESC"
@@ -3373,11 +3518,25 @@ STATUS_LABELS = {"new": "待跟进", "contacted": "已联系", "following": "跟
 MODE_LABELS = {"real": "真实数据", "demo": "演示数据"}
 
 
+def _adapt_xhs_url(url: str, edition: str = "cn") -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    target_host = "www.rednote.com" if str(edition or "").strip().lower() == "global" else "www.xiaohongshu.com"
+    return re.sub(
+        r"^https?://(?:www\.)?(?:xiaohongshu\.com|rednote\.com)(?=/|$|\?)",
+        f"https://{target_host}",
+        raw,
+        flags=re.IGNORECASE,
+    )
+
+
 def export_leads_csv(conn: sqlite3.Connection, **filters: Any) -> str:
     is_blind = _truthy(filters.get("blind"))
     should_mark = _should_mark_exported(filters, is_blind)
     batch_label, _task_info, _scope_label = _export_batch_meta(conn, filters, "CSV")
-    rows, _settings = _export_rows(conn, dict(filters))
+    rows, settings = _export_rows(conn, dict(filters))
+    xhs_edition = str(settings.get("xhs_site_edition") or "cn")
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     if is_blind:
@@ -3387,23 +3546,27 @@ def export_leads_csv(conn: sqlite3.Connection, **filters: Any) -> str:
             "IP属地", "评论提及地域", "意向院校地域",
             "手机号", "微信号", "QQ",
             "抖音号状态", "抖音号来源",
-            "来源关键词", "代表评论", "评论视频",
-            "首次发现", "最近采集", "真实活跃时间", "备注", "数据模式",
+            "来源关键词", "代表评论", "评论视频/笔记",
+            "首次发现", "最近采集", "真实活跃时间", "私信状态", "备注", "来源平台", "数据模式",
         ])
         for row in rows:
             item = _serialize_lead(row)
             contacts = item["contact"]
+            is_xhs = item["platform"] == "xiaohongshu"
+            purl = _adapt_xhs_url(item["profile_url"], xhs_edition) if is_xhs else item["profile_url"]
+            vurl = _adapt_xhs_url(item.get("latest_video_url", ""), xhs_edition) if is_xhs else item.get("latest_video_url", "")
             writer.writerow([
-                item["id"], item["nickname"], item["douyin_id"] or DOUYIN_ID_MISSING_TEXT,
-                item["profile_url"] or "未获取",
+                item["id"], item["nickname"], "—" if is_xhs else (item["douyin_id"] or DOUYIN_ID_MISSING_TEXT),
+                purl or "未获取",
                 STATUS_LABELS.get(item["status"], item["status"]), item.get("next_follow_at", ""),
                 item.get("ip_location", ""), item.get("mentioned_region", ""), item.get("college_region", ""),
                 " / ".join(contacts.get("phones", [])), " / ".join(contacts.get("wechat", [])),
                 " / ".join(contacts.get("qq", [])),
-                item["douyin_id_status_label"], item["douyin_id_source_label"],
-                item["source_keyword"], item.get("latest_text", ""), item.get("latest_video_url", ""),
+                "—" if is_xhs else item["douyin_id_status_label"], "—" if is_xhs else item["douyin_id_source_label"],
+                item["source_keyword"], item.get("latest_text", ""), vurl,
                 item["first_seen"], item.get("last_collected_at", ""), item.get("last_active_at") or "未知",
-                item["note"],
+                item.get("dm_status_label", "未检测"),
+                item["note"], item["platform_label"],
                 MODE_LABELS.get(item["data_mode"], item["data_mode"]),
             ])
         if should_mark and rows:
@@ -3415,28 +3578,32 @@ def export_leads_csv(conn: sqlite3.Connection, **filters: Any) -> str:
         "IP属地", "评论提及地域", "意向院校地域",
         "手机号", "微信号", "QQ",
         "抖音号状态", "抖音号来源",
-        "来源关键词", "代表评论", "评论视频", "评分依据",
+        "来源关键词", "代表评论", "评论视频/笔记", "评分依据",
         "人群分类", "核心需求", "目标年份", "详细标签", "建议跟进策略",
-        "首次发现", "最近采集", "真实活跃时间", "备注", "数据模式",
+        "首次发现", "最近采集", "真实活跃时间", "私信状态", "备注", "来源平台", "数据模式",
     ])
     for row in rows:
         item = _serialize_lead(row)
         contacts = item["contact"]
+        is_xhs = item["platform"] == "xiaohongshu"
+        purl = _adapt_xhs_url(item["profile_url"], xhs_edition) if is_xhs else item["profile_url"]
+        vurl = _adapt_xhs_url(item.get("latest_video_url", ""), xhs_edition) if is_xhs else item.get("latest_video_url", "")
         writer.writerow([
-            item["grade"], item["nickname"], item["douyin_id"] or DOUYIN_ID_MISSING_TEXT,
-            item["profile_url"] or "未获取", item["score"],
+            item["grade"], item["nickname"], "—" if is_xhs else (item["douyin_id"] or DOUYIN_ID_MISSING_TEXT),
+            purl or "未获取", item["score"],
             item.get("school_fit_label", ""), " / ".join(item.get("matched_majors", [])),
             STATUS_LABELS.get(item["status"], item["status"]), item.get("next_follow_at", ""),
             item.get("ip_location", ""), item.get("mentioned_region", ""), item.get("college_region", ""),
             " / ".join(contacts.get("phones", [])), " / ".join(contacts.get("wechat", [])),
             " / ".join(contacts.get("qq", [])),
-            item["douyin_id_status_label"], item["douyin_id_source_label"],
-            item["source_keyword"], item.get("latest_text", ""), item.get("latest_video_url", ""),
+            "—" if is_xhs else item["douyin_id_status_label"], "—" if is_xhs else item["douyin_id_source_label"],
+            item["source_keyword"], item.get("latest_text", ""), vurl,
             "；".join(f'{s["label"]}{s["points"]:+d}' for s in item["signals"]),
             item.get("persona", ""), item.get("need_type", ""), item.get("year_tag", ""),
             " / ".join(item.get("tags", [])), item.get("advice", ""),
             item["first_seen"], item.get("last_collected_at", ""), item.get("last_active_at") or "未知",
-            item["note"],
+            item.get("dm_status_label", "未检测"),
+            item["note"], item["platform_label"],
             MODE_LABELS.get(item["data_mode"], item["data_mode"]),
         ])
     if should_mark and rows:
@@ -3501,6 +3668,8 @@ def _stats_from_serialized_items(items: List[Dict[str, Any]], is_blind: bool) ->
             stats_rows.append([dim_name, label, cnt])
     id_counts = {"resolved": 0, "manual": 0, "missing": 0, "failed": 0}
     for it in items:
+        if str(it.get("platform") or "douyin") != "douyin":
+            continue
         st = str(it.get("douyin_id_status") or "missing")
         if st in id_counts:
             id_counts[st] += 1
@@ -3521,6 +3690,7 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
     should_mark = _should_mark_exported(filters, is_blind)
     batch_label, task_info, scope_label = _export_batch_meta(conn, filters, "Excel")
     rows, settings = _export_rows(conn, dict(filters))
+    xhs_edition = str(settings.get("xhs_site_edition") or "cn")
     overview_data = overview(conn)
     builder = XlsxBuilder()
     serialized_items = [_serialize_lead(row) for row in rows]
@@ -3530,34 +3700,40 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
             "线索ID", "昵称", "抖音号", "主页链接", "跟进状态", "下次回访",
             "IP属地", "评论提及地域", "意向院校地域",
             "手机号", "微信号", "QQ", "抖音号状态", "抖音号来源", "来源关键词",
-            "代表评论", "评论视频",
+            "代表评论", "评论视频/笔记",
             "首次发现", "最近采集", "真实活跃时间",
-            "跟进备注", "数据模式",
+            "私信状态", "跟进备注", "来源平台", "数据模式",
         ]
         detail_rows: List[List[Any]] = [detail_headers]
         for item in serialized_items:
             contacts = item["contact"]
-            purl = str(item.get("profile_url") or "").strip()
-            profile_cell: Any = HyperlinkCell(purl, "打开抖音主页") if purl.lower().startswith(("http://", "https://")) else TextCell("未获取")
+            is_xhs = item["platform"] == "xiaohongshu"
+            raw_purl = str(item.get("profile_url") or "").strip()
+            purl = _adapt_xhs_url(raw_purl, xhs_edition) if is_xhs else raw_purl
+            vurl = _adapt_xhs_url(str(item.get("latest_video_url") or ""), xhs_edition) if is_xhs else item.get("latest_video_url", "")
+            profile_label = "打开小红书主页" if is_xhs else "打开抖音主页"
+            profile_cell: Any = HyperlinkCell(purl, profile_label) if purl.lower().startswith(("http://", "https://")) else TextCell("未获取")
             detail_rows.append([
                 int(item["id"]), item["nickname"],
-                TextCell(item["douyin_id"] or DOUYIN_ID_MISSING_TEXT),
+                TextCell("—" if is_xhs else (item["douyin_id"] or DOUYIN_ID_MISSING_TEXT)),
                 profile_cell,
                 STATUS_LABELS.get(item["status"], item["status"]), item.get("next_follow_at", ""),
                 item.get("ip_location", ""), item.get("mentioned_region", ""), item.get("college_region", ""),
                 " / ".join(contacts.get("phones", [])),
                 " / ".join(contacts.get("wechat", [])), " / ".join(contacts.get("qq", [])),
-                item["douyin_id_status_label"], item["douyin_id_source_label"],
+                "—" if is_xhs else item["douyin_id_status_label"], "—" if is_xhs else item["douyin_id_source_label"],
                 item["source_keyword"],
-                item.get("latest_text", ""), item.get("latest_video_url", ""),
+                item.get("latest_text", ""), vurl,
                 _friendly_time(item["first_seen"]),
                 _friendly_time(item.get("last_collected_at", "")),
-                _friendly_time(item.get("last_active_at", "")) if item.get("last_active_at") else "未知", item["note"],
+                _friendly_time(item.get("last_active_at", "")) if item.get("last_active_at") else "未知",
+                item.get("dm_status_label", "未检测"), item["note"],
+                item["platform_label"],
                 MODE_LABELS.get(item["data_mode"], item["data_mode"]),
             ])
         builder.add_sheet(
             "线索明细", detail_rows,
-            widths=[10, 20, 24, 20, 10, 14, 12, 14, 14, 16, 16, 12, 16, 16, 16, 46, 32, 18, 18, 18, 26, 10],
+            widths=[10, 20, 24, 20, 10, 14, 12, 14, 14, 16, 16, 12, 16, 16, 16, 46, 32, 18, 18, 18, 12, 26, 10, 10],
             autofilter=True,
         )
     else:
@@ -3565,18 +3741,22 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
             "意向等级", "昵称", "抖音号", "主页链接", "意向分", "本校适配度", "匹配专业群", "跟进状态", "下次回访", "人群分类", "核心需求", "目标年份",
             "IP属地", "评论提及地域", "意向院校地域",
             "手机号", "微信号", "QQ", "抖音号状态", "抖音号来源", "来源关键词",
-            "代表评论", "评论视频", "详细标签", "评分依据", "建议跟进策略",
+            "代表评论", "评论视频/笔记", "详细标签", "评分依据", "建议跟进策略",
             "首次发现", "最近采集", "真实活跃时间",
-            "跟进备注", "数据模式",
+            "私信状态", "跟进备注", "来源平台", "数据模式",
         ]
         detail_rows = [detail_headers]
         for item in serialized_items:
             contacts = item["contact"]
-            purl = str(item.get("profile_url") or "").strip()
-            profile_cell = HyperlinkCell(purl, "打开抖音主页") if purl.lower().startswith(("http://", "https://")) else TextCell("未获取")
+            is_xhs = item["platform"] == "xiaohongshu"
+            raw_purl = str(item.get("profile_url") or "").strip()
+            purl = _adapt_xhs_url(raw_purl, xhs_edition) if is_xhs else raw_purl
+            vurl = _adapt_xhs_url(str(item.get("latest_video_url") or ""), xhs_edition) if is_xhs else item.get("latest_video_url", "")
+            profile_label = "打开小红书主页" if is_xhs else "打开抖音主页"
+            profile_cell = HyperlinkCell(purl, profile_label) if purl.lower().startswith(("http://", "https://")) else TextCell("未获取")
             detail_rows.append([
                 item["grade"], item["nickname"],
-                TextCell(item["douyin_id"] or DOUYIN_ID_MISSING_TEXT),
+                TextCell("—" if is_xhs else (item["douyin_id"] or DOUYIN_ID_MISSING_TEXT)),
                 profile_cell, int(item["score"]),
                 item.get("school_fit_label", ""), " / ".join(item.get("matched_majors", [])),
                 STATUS_LABELS.get(item["status"], item["status"]), item.get("next_follow_at", ""),
@@ -3584,19 +3764,21 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
                 item.get("ip_location", ""), item.get("mentioned_region", ""), item.get("college_region", ""),
                 " / ".join(contacts.get("phones", [])),
                 " / ".join(contacts.get("wechat", [])), " / ".join(contacts.get("qq", [])),
-                item["douyin_id_status_label"], item["douyin_id_source_label"],
+                "—" if is_xhs else item["douyin_id_status_label"], "—" if is_xhs else item["douyin_id_source_label"],
                 item["source_keyword"],
-                item.get("latest_text", ""), item.get("latest_video_url", ""),
+                item.get("latest_text", ""), vurl,
                 " / ".join(item.get("tags", [])),
                 "；".join(f'{s["label"]}{s["points"]:+d}' for s in item["signals"]),
                 item.get("advice", ""), _friendly_time(item["first_seen"]),
                 _friendly_time(item.get("last_collected_at", "")),
-                _friendly_time(item.get("last_active_at", "")) if item.get("last_active_at") else "未知", item["note"],
+                _friendly_time(item.get("last_active_at", "")) if item.get("last_active_at") else "未知",
+                item.get("dm_status_label", "未检测"), item["note"],
+                item["platform_label"],
                 MODE_LABELS.get(item["data_mode"], item["data_mode"]),
             ])
         builder.add_sheet(
             "线索明细", detail_rows,
-            widths=[13, 20, 24, 20, 10, 14, 22, 10, 14, 16, 12, 10, 12, 14, 14, 16, 16, 12, 16, 16, 16, 46, 32, 28, 40, 46, 18, 18, 18, 26, 10],
+            widths=[13, 20, 24, 20, 10, 14, 22, 10, 14, 16, 12, 10, 12, 14, 14, 16, 16, 12, 16, 16, 16, 46, 32, 28, 40, 46, 18, 18, 18, 12, 26, 10, 10],
             autofilter=True,
         )
 
@@ -3640,6 +3822,9 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
         ("对口专业群", None if is_blind else filters.get("matched_major")),
         ("人群分类", None if is_blind else filters.get("persona")), ("核心需求", None if is_blind else filters.get("need_type")),
         ("目标年份", None if is_blind else filters.get("year_tag")), ("数据模式", filters.get("data_mode")),
+        ("来源平台", PLATFORM_LABELS.get(str(filters.get("platform") or "").lower(), "")),
+        ("私信状态", DM_STATUS_LABELS.get(str(filters.get("dm_status") or "").lower(), "")),
+        ("排除关私信", "是" if _truthy(filters.get("hide_dm_restricted")) else ""),
         ("地域筛选", filters.get("region")), ("来源关键词", filters.get("keyword")),
         ("抖音号状态", filters.get("douyin_id_status")),
         ("关键词搜索", filters.get("query")),
@@ -4126,12 +4311,18 @@ def evaluate_task_outcome(
     failed_items: Optional[List[Dict[str, Any]]] = None,
     login_expired: bool = False,
     verification_reason: str = "",
+    platform: str = "douyin",
 ) -> Tuple[str, str, str]:
     """根据采集统计与失败明细精确判定任务终态，杜绝虚假成功。返回 (status, failure_reason, message)。"""
     failures = list(failed_items or [])
+    is_xhs = str(platform or "douyin").strip().lower() == "xiaohongshu"
+    plat_label = "小红书" if is_xhs else "抖音"
+    content_word = "笔记" if is_xhs else "视频"
+    count_unit = "篇" if is_xhs else "个"
+    unit_label = f"{count_unit}{content_word}"
     if login_expired:
-        reason = str(stats.get("login_reason") or "抖音登录态已失效或页面要求重新登录")
-        return "login_expired", reason, "抖音登录态已失效，请重新登录后重试"
+        reason = str(stats.get("login_reason") or f"{plat_label}登录态已失效或页面要求重新登录")
+        return "login_expired", reason, f"{plat_label}登录态已失效，请重新登录后重试"
     if verification_reason:
         return "waiting_verification", verification_reason, f"等待验证未完成：{verification_reason}"
 
@@ -4156,17 +4347,22 @@ def evaluate_task_outcome(
     search_hits = int(stats.get("search_hits", 0))
     comments_seen = int(stats.get("comments_seen", 0))
     filtered_region = int(stats.get("filtered_region", 0))
-    filtered_old = int(stats.get("filtered_old", 0))
+    filtered_old = max(
+        int(stats.get("filtered_old", 0)),
+        int(stats.get("filtered_stale_comments", 0)),
+        int(stats.get("skipped_old", 0)),
+    )
+    skipped_author = int(stats.get("skipped_author", 0))
     skipped_videos_region = int(stats.get("skipped_videos_region", 0))
     skipped_videos_irrelevant = int(stats.get("skipped_videos_irrelevant", 0))
     skipped_videos_dup = int(stats.get("skipped_videos_dup", 0))
     skipped_comments = int(stats.get("skipped", 0))
     error_count = max(len(failures), int(stats.get("errors", 0)), videos_failed)
 
-    # 全部尝试视频失败且无任何成功处理的视频，必须判定为 failed（不得误判为 partial_success）
+    # 全部尝试视频/笔记失败且无任何成功处理，必须判定为 failed（不得误判为 partial_success）
     if videos_attempted > 0 and videos_succeeded == 0 and (videos_failed > 0 or error_count > 0):
         first_reason = (video_failures[0].get("reason", "") if video_failures else (failures[0].get("reason", "") if failures else ""))
-        reason = first_reason or f"全部 {videos_attempted} 个视频采集失败，无成功处理视频"
+        reason = first_reason or f"全部 {videos_attempted} {unit_label}采集失败，无成功处理内容"
         return "failed", reason, f"采集失败：{reason}"
 
     if error_count > 0 and videos_succeeded == 0 and ingested == 0 and skipped_videos_region == 0 and skipped_videos_irrelevant == 0 and skipped_videos_dup == 0:
@@ -4174,23 +4370,25 @@ def evaluate_task_outcome(
         reason = first_reason or f"全部关键词采集失败（异常 {error_count} 项）"
         return "failed", reason, f"采集失败：{reason}"
 
-    if search_hits == 0 and videos_attempted == 0 and videos_succeeded == 0 and comments_seen == 0 and error_count == 0:
-        reason = "所选关键词未搜索到任何可用视频结果"
+    if search_hits == 0 and videos_attempted == 0 and videos_succeeded == 0 and comments_seen == 0 and error_count == 0 and skipped_videos_dup == 0 and skipped_videos_irrelevant == 0:
+        reason = f"所选关键词未搜索到任何可用{'笔记' if is_xhs else '视频'}结果"
         return "no_results", reason, "无搜索结果"
 
     if error_count > 0:
-        reason = f"部分关键词或视频采集失败（成功视频 {videos_succeeded} 个，失败 {error_count} 项），其余已完成"
-        return "partial_success", reason, f"部分成功：成功视频 {videos_succeeded} 个，{error_count} 项失败可重试"
+        reason = f"部分关键词或内容采集失败（成功 {videos_succeeded} {unit_label}，失败 {error_count} 项），其余已完成"
+        return "partial_success", reason, f"部分成功：成功 {videos_succeeded} {unit_label}，{error_count} 项失败可重试"
 
-    filtered_total = filtered_region + filtered_old + skipped_videos_region + skipped_videos_irrelevant + skipped_videos_dup + skipped_comments
+    filtered_total = filtered_region + filtered_old + skipped_author + skipped_videos_region + skipped_videos_irrelevant + skipped_videos_dup + skipped_comments
     if ingested == 0 and filtered_total > 0:
         parts = []
         if skipped_videos_region:
-            parts.append(f"外省视频 {skipped_videos_region} 个")
+            parts.append(f"外省{content_word} {skipped_videos_region} {count_unit}")
         if skipped_videos_irrelevant:
-            parts.append(f"无关推荐视频 {skipped_videos_irrelevant} 个")
+            parts.append(f"无关推荐{content_word} {skipped_videos_irrelevant} {count_unit}")
         if skipped_videos_dup:
-            parts.append(f"重复/冷却视频 {skipped_videos_dup} 个")
+            parts.append(f"重复/冷却{content_word} {skipped_videos_dup} {count_unit}")
+        if skipped_author:
+            parts.append(f"排除笔记作者评论 {skipped_author} 条")
         if filtered_region:
             parts.append(f"外省或无属地评论 {filtered_region} 条")
         if filtered_old:
@@ -4317,28 +4515,106 @@ def parse_douyin_video_targets(
     return results
 
 
-def list_watched_videos(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
-    """列出常盯抖音视频清单，并附带各视频历史已产出线索与评论统计。"""
+_XHS_URL_SCAN_RE = re.compile(r"https?://[^\s<>\"'，。；！？、)）\]】]+", re.IGNORECASE)
+_XHS_NOTE_ID_RE = re.compile(r"/(?:explore|discovery/item|notes?)/([0-9a-fA-F]{24}|[0-9a-zA-Z]{16,32})")
+
+
+def parse_xhs_note_targets(
+    raw: Any,
+    *,
+    default_label: str = "定向笔记",
+    limit: int = 30,
+) -> List[Dict[str, str]]:
+    """解析用户粘贴的小红书/Rednote 笔记链接（explore / discovery/item / xhslink.com 短链）或 24 位笔记 ID。"""
+    label = _clean_text(default_label, 40) or "定向笔记"
+    results: List[Dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(note_id: str, url: str, kw: str) -> None:
+        if len(results) >= limit:
+            return
+        nid = str(note_id or "").strip()
+        clean_url = str(url or "").strip().rstrip(".,;!?，。；！？)）]】\"'")
+        item_kw = _clean_text(kw, 40) or label
+        if clean_url:
+            parsed = urlparse(clean_url)
+            host = (parsed.hostname or "").lower()
+            is_xhs = any(host == d or host.endswith("." + d) for d in ("xiaohongshu.com", "rednote.com", "xhslink.com"))
+            if not is_xhs:
+                return
+            if not nid:
+                m = _XHS_NOTE_ID_RE.search(parsed.path or "")
+                if m:
+                    nid = m.group(1)
+            dedup_key = f"id:{nid}" if nid else f"url:{clean_url}"
+            if dedup_key in seen:
+                return
+            seen.add(dedup_key)
+            results.append({"video_id": nid, "url": clean_url, "keyword": item_kw})
+            return
+        if nid and re.fullmatch(r"[0-9a-fA-F]{24}", nid):
+            dedup_key = f"id:{nid}"
+            if dedup_key in seen:
+                return
+            seen.add(dedup_key)
+            results.append({"video_id": nid, "url": f"https://www.xiaohongshu.com/explore/{nid}", "keyword": item_kw})
+
+    def _parse_block(text: str, kw: str) -> None:
+        for line in re.split(r"[\r\n]+", str(text or "")):
+            chunk = line.strip()
+            if not chunk:
+                continue
+            urls = _XHS_URL_SCAN_RE.findall(chunk)
+            if urls:
+                for u in urls:
+                    _add("", u, kw)
+                continue
+            for token in re.split(r"[,，;\s]+", chunk):
+                tok = token.strip()
+                if re.fullmatch(r"[0-9a-fA-F]{24}", tok):
+                    _add(tok, "", kw)
+
+    if isinstance(raw, str):
+        _parse_block(raw, label)
+    elif isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, dict):
+                entry_kw = _clean_text(entry.get("keyword"), 40) or label
+                _add(str(entry.get("video_id") or entry.get("note_id") or ""), str(entry.get("url") or ""), entry_kw)
+            elif isinstance(entry, str):
+                _parse_block(entry, label)
+    return results
+
+
+def list_watched_videos(conn: sqlite3.Connection, platform: Optional[str] = None) -> List[Dict[str, Any]]:
+    """列出常盯抖音视频 / 小红书笔记清单，并附带历史已产出线索与评论统计。"""
     settings = db.get_settings(conn)
     prov_sql, prov_params = _province_scope_sql(settings, "l")
-    rows = conn.execute(
-        "SELECT * FROM watched_videos ORDER BY enabled DESC, id DESC"
-    ).fetchall()
+    plat_filter = str(platform or "").strip().lower()
+    if plat_filter in VALID_PLATFORMS:
+        rows = conn.execute(
+            "SELECT * FROM watched_videos WHERE platform = ? ORDER BY enabled DESC, id DESC",
+            (plat_filter,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM watched_videos ORDER BY enabled DESC, id DESC"
+        ).fetchall()
     vid_list = [str(r["video_id"] or "") for r in rows if str(r["video_id"] or "")]
-    stats_map: Dict[str, Dict[str, Any]] = {}
+    stats_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
     if vid_list:
         marks = ",".join("?" for _ in vid_list)
         for srow in conn.execute(
-            f"SELECT e.video_id AS vid, COUNT(*) AS ev_cnt, "
+            f"SELECT e.platform AS plat, e.video_id AS vid, COUNT(*) AS ev_cnt, "
             f"COUNT(DISTINCT e.lead_id) AS lead_cnt, "
             f"COUNT(DISTINCT CASE WHEN l.is_noise = 0 AND l.is_creator = 0 THEN e.lead_id END) AS clean_cnt, "
             f"MAX(e.video_title) AS latest_title "
             f"FROM evidences e JOIN leads l ON l.id = e.lead_id "
             f"WHERE l.deleted_at = '' AND {prov_sql} AND e.video_id IN ({marks}) "
-            f"GROUP BY e.video_id",
+            f"GROUP BY e.platform, e.video_id",
             prov_params + vid_list,
         ).fetchall():
-            stats_map[str(srow["vid"])] = {
+            stats_map[(str(srow["plat"] or "douyin"), str(srow["vid"]))] = {
                 "evidence_count": int(srow["ev_cnt"] or 0),
                 "lead_count": int(srow["lead_cnt"] or 0),
                 "clean_lead_count": int(srow["clean_cnt"] or 0),
@@ -4348,9 +4624,10 @@ def list_watched_videos(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
     for row in rows:
         item = dict(row)
         item["id"] = int(item["id"])
+        item["platform"] = str(item.get("platform") or "douyin").strip().lower() or "douyin"
         item["enabled"] = bool(item.get("enabled"))
         item["scan_count"] = int(item.get("scan_count") or 0)
-        st = stats_map.get(str(item.get("video_id") or ""), {})
+        st = stats_map.get((item["platform"], str(item.get("video_id") or "")), {})
         item["evidence_count"] = st.get("evidence_count", 0)
         item["lead_count"] = st.get("lead_count", 0)
         item["clean_lead_count"] = st.get("clean_lead_count", 0)
@@ -4364,27 +4641,41 @@ def add_watched_videos(
     raw_input: Any,
     label: str = "",
     note: str = "",
+    platform: str = "douyin",
 ) -> Dict[str, Any]:
-    """解析并批量加入常盯视频清单（支持直链、图文 /note/ 链接、v.douyin.com 短链、19位视频 ID 与 App 分享口令）。"""
-    clean_label = _clean_text(label, 40) or "常盯视频"
+    """解析并批量加入常盯清单（支持抖音视频/图文/短链与小红书/Rednote 笔记/短链）。"""
+    plat = str(platform or "douyin").strip().lower()
+    if plat not in VALID_PLATFORMS:
+        raise ServiceError("无效的常盯平台（仅支持 douyin / xiaohongshu）")
+    default_label = "常盯笔记" if plat == "xiaohongshu" else "常盯视频"
+    clean_label = _clean_text(label, 40) or default_label
     clean_note = _clean_text(note, 120)
-    parsed = parse_douyin_video_targets(raw_input, default_label=clean_label)
-    if not parsed:
-        raise ServiceError("未识别到有效的抖音视频链接、短链或视频 ID，请检查输入")
+    if plat == "xiaohongshu":
+        parsed = parse_xhs_note_targets(raw_input, default_label=clean_label)
+        if not parsed:
+            raise ServiceError("未识别到有效的小红书笔记链接、短链或笔记 ID，请检查输入")
+    else:
+        parsed = parse_douyin_video_targets(raw_input, default_label=clean_label)
+        if not parsed:
+            raise ServiceError("未识别到有效的抖音视频链接、短链或视频 ID，请检查输入")
     now_ts = _now()
     added: List[Dict[str, Any]] = []
     re_enabled = 0
     existed = 0
     for entry in parsed:
         vid = str(entry.get("video_id") or "").strip()
-        url = str(entry.get("url") or "").strip() or (f"https://www.douyin.com/video/{vid}" if vid else "")
-        uk = f"id:{vid}" if vid else f"url:{url}"
+        if plat == "xiaohongshu":
+            url = str(entry.get("url") or "").strip() or (f"https://www.xiaohongshu.com/explore/{vid}" if vid else "")
+            uk = f"xhs:id:{vid}" if vid else f"xhs:url:{url}"
+        else:
+            url = str(entry.get("url") or "").strip() or (f"https://www.douyin.com/video/{vid}" if vid else "")
+            uk = f"id:{vid}" if vid else f"url:{url}"
         existing = conn.execute(
             "SELECT * FROM watched_videos WHERE unique_key = ?", (uk,)
         ).fetchone()
         if existing is None and vid:
             existing = conn.execute(
-                "SELECT * FROM watched_videos WHERE video_id = ?", (vid,)
+                "SELECT * FROM watched_videos WHERE platform = ? AND video_id = ?", (plat, vid)
             ).fetchone()
         if existing is not None:
             updates: List[str] = ["updated_at = ?"]
@@ -4394,7 +4685,7 @@ def add_watched_videos(
                 re_enabled += 1
             else:
                 existed += 1
-            if clean_label and clean_label != "常盯视频":
+            if clean_label and clean_label != default_label:
                 updates.append("label = ?")
                 params.append(clean_label)
             if clean_note:
@@ -4404,25 +4695,27 @@ def add_watched_videos(
             conn.execute(f"UPDATE watched_videos SET {', '.join(updates)} WHERE id = ?", params)
             continue
         cur = conn.execute(
-            "INSERT INTO watched_videos(video_id, url, unique_key, label, note, enabled, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-            (vid, url, uk, clean_label, clean_note, now_ts, now_ts),
+            "INSERT INTO watched_videos(platform, video_id, url, unique_key, label, note, enabled, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
+            (plat, vid, url, uk, clean_label, clean_note, now_ts, now_ts),
         )
         added.append({
-            "id": int(cur.lastrowid), "video_id": vid, "url": url, "label": clean_label, "note": clean_note,
+            "id": int(cur.lastrowid), "platform": plat, "video_id": vid, "url": url, "label": clean_label, "note": clean_note,
         })
     return {
         "added": len(added),
         "re_enabled": re_enabled,
         "existed": existed,
-        "items": list_watched_videos(conn),
+        "items": list_watched_videos(conn, platform=plat if plat == "xiaohongshu" else None),
     }
 
 
 def update_watched_video(conn: sqlite3.Connection, item_id: int, changes: Dict[str, Any]) -> Dict[str, Any]:
     row = conn.execute("SELECT * FROM watched_videos WHERE id = ?", (int(item_id),)).fetchone()
     if not row:
-        raise ServiceError("常盯视频不存在")
+        raise ServiceError("常盯条目不存在")
+    plat = str(row["platform"] or "douyin")
+    default_label = "常盯笔记" if plat == "xiaohongshu" else "常盯视频"
     updates: List[str] = ["updated_at = ?"]
     params: List[Any] = [_now()]
     if "enabled" in changes:
@@ -4430,7 +4723,7 @@ def update_watched_video(conn: sqlite3.Connection, item_id: int, changes: Dict[s
         params.append(1 if changes["enabled"] else 0)
     if "label" in changes:
         updates.append("label = ?")
-        params.append(_clean_text(changes["label"], 40) or "常盯视频")
+        params.append(_clean_text(changes["label"], 40) or default_label)
     if "note" in changes:
         updates.append("note = ?")
         params.append(_clean_text(changes["note"], 120))
@@ -4439,38 +4732,57 @@ def update_watched_video(conn: sqlite3.Connection, item_id: int, changes: Dict[s
     for item in list_watched_videos(conn):
         if item["id"] == int(item_id):
             return item
-    raise ServiceError("常盯视频不存在")
+    raise ServiceError("常盯条目不存在")
 
 
 def delete_watched_video(conn: sqlite3.Connection, item_id: int) -> None:
     conn.execute("DELETE FROM watched_videos WHERE id = ?", (int(item_id),))
 
 
-def mark_watched_video_scanned(conn: sqlite3.Connection, *, video_id: str = "", url: str = "") -> int:
-    """定向视频采集成功后同步回写常盯视频的最近回扫时间、回扫次数，并在短链解析后补齐 video_id。"""
+def mark_watched_video_scanned(
+    conn: sqlite3.Connection,
+    *,
+    video_id: str = "",
+    url: str = "",
+    platform: Optional[str] = None,
+) -> int:
+    """定向视频/笔记采集成功后同步回写常盯条目的最近回扫时间、回扫次数，并在短链解析后补齐 ID。"""
     vid = str(video_id or "").strip()
     raw_url = str(url or "").strip()
     if not vid and not raw_url:
         return 0
+    plat = str(platform or "").strip().lower()
     now_ts = _now()
     row = None
     if vid:
-        row = conn.execute("SELECT * FROM watched_videos WHERE video_id = ? LIMIT 1", (vid,)).fetchone()
+        if plat in VALID_PLATFORMS:
+            row = conn.execute(
+                "SELECT * FROM watched_videos WHERE platform = ? AND video_id = ? LIMIT 1", (plat, vid)
+            ).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM watched_videos WHERE video_id = ? LIMIT 1", (vid,)).fetchone()
     if row is None and raw_url:
-        row = conn.execute("SELECT * FROM watched_videos WHERE url = ? LIMIT 1", (raw_url,)).fetchone()
+        if plat in VALID_PLATFORMS:
+            row = conn.execute(
+                "SELECT * FROM watched_videos WHERE platform = ? AND url = ? LIMIT 1", (plat, raw_url)
+            ).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM watched_videos WHERE url = ? LIMIT 1", (raw_url,)).fetchone()
     if row is None:
         return 0
+    row_plat = str(row["platform"] or "douyin")
     # 若原记录是短链且尚未记录 video_id，在不与已有 id 冲突的前提下补齐 video_id
     new_vid = str(row["video_id"] or "")
     new_uk = str(row["unique_key"] or "")
     if not new_vid and vid:
+        cand_uk = f"xhs:id:{vid}" if row_plat == "xiaohongshu" else f"id:{vid}"
         conflict = conn.execute(
-            "SELECT id FROM watched_videos WHERE (unique_key = ? OR video_id = ?) AND id != ?",
-            (f"id:{vid}", vid, int(row["id"])),
+            "SELECT id FROM watched_videos WHERE (unique_key = ? OR (platform = ? AND video_id = ?)) AND id != ?",
+            (cand_uk, row_plat, vid, int(row["id"])),
         ).fetchone()
         if conflict is None:
             new_vid = vid
-            new_uk = f"id:{vid}"
+            new_uk = cand_uk
     conn.execute(
         "UPDATE watched_videos SET video_id = ?, unique_key = ?, last_scanned_at = ?, "
         "scan_count = scan_count + 1, updated_at = ? WHERE id = ?",
@@ -4480,39 +4792,58 @@ def mark_watched_video_scanned(conn: sqlite3.Connection, *, video_id: str = "", 
 
 
 def build_watchlist_task_payload(conn: sqlite3.Connection, options: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """将全部启用的常盯视频封装为可直接发起的纯定向挖评任务参数。"""
+    """将全部启用的常盯视频/笔记封装为可直接发起的纯定向挖评任务参数。"""
     opts = options or {}
+    plat = str(opts.get("platform") or "douyin").strip().lower()
+    if plat not in VALID_PLATFORMS:
+        raise ServiceError("无效的常盯平台（仅支持 douyin / xiaohongshu）")
+    is_xhs = plat == "xiaohongshu"
     rows = conn.execute(
-        "SELECT * FROM watched_videos WHERE enabled = 1 ORDER BY id DESC LIMIT 30"
+        "SELECT * FROM watched_videos WHERE enabled = 1 AND platform = ? ORDER BY id DESC LIMIT 30",
+        (plat,),
     ).fetchall()
     if not rows:
-        raise ServiceError("常盯视频清单中没有启用中的视频，请先添加并启用至少 1 条视频")
+        item_word = "小红书笔记" if is_xhs else "抖音视频"
+        raise ServiceError(f"常盯清单中没有启用中的{item_word}，请先添加并启用至少 1 条")
+    default_label = "常盯笔记" if is_xhs else "常盯视频"
     targets = [
         {
             "video_id": str(r["video_id"] or ""),
             "url": str(r["url"] or ""),
-            "keyword": str(r["label"] or "常盯视频"),
+            "keyword": str(r["label"] or default_label),
         }
         for r in rows
     ]
     ts_label = datetime.now().strftime("%m-%d %H:%M")
-    max_comments = int(opts.get("max_comments") or 80)
+    max_comments = int(opts.get("max_comments") or opts.get("max_comments_per_video") or 80)
     raw_age = opts.get("comment_max_age_days")
     comment_max_age_days = 30 if raw_age is None or raw_age == "" else int(raw_age)
     include_replies = True if "include_replies" not in opts else bool(opts["include_replies"])
+    cfg: Dict[str, Any] = {
+        "platform": plat,
+        "max_comments": max(1, min(500, max_comments)),
+        "comment_max_age_days": max(0, min(3650, comment_max_age_days)),
+        "include_replies": include_replies,
+        "max_reply_expands": 5,
+        "skip_recent_hours": 0,
+        "wait_captcha": True,
+    }
+    if "only_target_province" in opts:
+        cfg["only_target_province"] = bool(opts["only_target_province"])
+    if is_xhs and opts.get("xhs_site_edition") in VALID_XHS_EDITIONS:
+        cfg["xhs_site_edition"] = str(opts["xhs_site_edition"])
+    default_name = (
+        f"小红书常盯笔记回扫 ({len(targets)}篇) · {ts_label}"
+        if is_xhs
+        else f"常盯视频回扫 ({len(targets)}个) · {ts_label}"
+    )
     return {
-        "name": _clean_text(opts.get("name"), 80) or f"常盯视频回扫 ({len(targets)}个) · {ts_label}",
+        "name": _clean_text(opts.get("name"), 80) or default_name,
         "mode": "real",
+        "platform": plat,
         "keywords": [],
         "target_videos": targets,
-        "config": {
-            "max_comments": max(1, min(500, max_comments)),
-            "comment_max_age_days": max(0, min(3650, comment_max_age_days)),
-            "include_replies": include_replies,
-            "max_reply_expands": 5,
-            "skip_recent_hours": 0,
-            "wait_captcha": True,
-        },
+        "config": cfg,
     }
 
 
@@ -4520,16 +4851,42 @@ def create_task(conn: sqlite3.Connection, payload: Dict[str, Any]) -> Dict[str, 
     mode = payload.get("mode") or "real"
     if mode not in VALID_TASK_MODES:
         raise ServiceError("无效的采集模式")
+    incoming_config = dict(payload.get("config") or {})
+    flat_aliases = {
+        "max_videos_per_keyword": "max_videos",
+        "max_comments_per_video": "max_comments",
+        "skip_scanned_hours": "skip_recent_hours",
+        "publish_time": "publish_time",
+        "comment_max_age_days": "comment_max_age_days",
+        "sort_type": "sort_type",
+        "include_replies": "include_replies",
+        "max_reply_expands": "max_reply_expands",
+        "wait_captcha": "wait_captcha",
+        "only_target_province": "only_target_province",
+        "platform": "platform",
+        "xhs_site_edition": "xhs_site_edition",
+    }
+    for src_k, dst_k in flat_aliases.items():
+        if src_k in payload and dst_k not in incoming_config:
+            incoming_config[dst_k] = payload[src_k]
+
+    task_platform = str(incoming_config.get("platform") or "douyin").strip().lower()
+    if task_platform not in VALID_PLATFORMS:
+        raise ServiceError("无效的采集平台（仅支持 douyin / xiaohongshu）")
+
     if mode == "real":
-        active_real = conn.execute(
-            "SELECT id FROM tasks WHERE mode = 'real' AND ("
+        active_rows = conn.execute(
+            "SELECT id, config_json FROM tasks WHERE mode = 'real' AND ("
             "status IN ('queued', 'running', 'stopping') "
             "OR (status = 'waiting_verification' AND finished_at IS NULL)"
-            ") ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        if active_real:
-            raise ServiceError(f"已有真实采集任务 #{active_real['id']} 正在运行，请等待它结束后再发起")
-    incoming_config = payload.get("config") or {}
+            ") ORDER BY id DESC"
+        ).fetchall()
+        for active_real in active_rows:
+            active_cfg = _parse_json(active_real["config_json"], {})
+            active_plat = str(active_cfg.get("platform") or "douyin").strip().lower()
+            if active_plat == task_platform:
+                plat_label = PLATFORM_LABELS.get(task_platform, task_platform)
+                raise ServiceError(f"已有{plat_label}真实采集任务 #{active_real['id']} 正在运行，请等待它结束后再发起")
     raw_target_videos = (
         payload.get("target_videos")
         if "target_videos" in payload
@@ -4538,19 +4895,26 @@ def create_task(conn: sqlite3.Connection, payload: Dict[str, Any]) -> Dict[str, 
     target_video_label = (
         payload.get("target_video_label")
         or incoming_config.get("target_video_label")
-        or "定向视频"
+        or ("定向笔记" if task_platform == "xiaohongshu" else "定向视频")
     )
     has_raw_target_input = (
         (isinstance(raw_target_videos, str) and bool(raw_target_videos.strip()))
         or (isinstance(raw_target_videos, list) and len(raw_target_videos) > 0)
     )
-    target_videos = parse_douyin_video_targets(raw_target_videos, default_label=str(target_video_label))
-    if has_raw_target_input and not target_videos:
-        raise ServiceError(
-            "未识别到有效的抖音视频链接或视频 ID，请粘贴 douyin.com/video/...、v.douyin.com/... 短链或 19 位视频 ID"
-        )
+    if task_platform == "xiaohongshu":
+        target_videos = parse_xhs_note_targets(raw_target_videos, default_label=str(target_video_label))
+        if has_raw_target_input and not target_videos:
+            raise ServiceError(
+                "未识别到有效的小红书笔记链接或笔记 ID，请粘贴 xiaohongshu.com/explore/...、rednote.com/explore/... 或 xhslink.com 短链"
+            )
+    else:
+        target_videos = parse_douyin_video_targets(raw_target_videos, default_label=str(target_video_label))
+        if has_raw_target_input and not target_videos:
+            raise ServiceError(
+                "未识别到有效的抖音视频链接或视频 ID，请粘贴 douyin.com/video/...、v.douyin.com/... 短链或 19 位视频 ID"
+            )
     if target_videos and mode != "real":
-        raise ServiceError("指定抖音视频链接定向挖评仅支持「真实采集」模式，请先切换为真实采集")
+        raise ServiceError("指定链接定向挖评仅支持「真实采集」模式，请先切换为真实采集")
 
     has_retry_videos = bool(
         (isinstance(incoming_config.get("retry_videos"), list) and incoming_config.get("retry_videos"))
@@ -4569,23 +4933,28 @@ def create_task(conn: sqlite3.Connection, payload: Dict[str, Any]) -> Dict[str, 
             "SELECT keyword FROM keywords WHERE enabled = 1 ORDER BY priority, id"
         )]
     if not keywords and not target_videos and not has_retry_videos:
-        raise ServiceError("请至少选择一个启用中的关键词，或粘贴一条抖音视频链接")
+        raise ServiceError("请至少选择一个启用中的关键词，或粘贴一条目标链接")
     settings = db.get_settings(conn)
-    defaults = {
+    defaults: Dict[str, Any] = {
+        "platform": task_platform,
         "max_videos": int(settings.get("max_videos_per_keyword", 12)),
         "max_comments": int(settings.get("max_comments_per_video", 80)),
         "include_replies": True,
         "max_reply_expands": 5,
         "wait_captcha": True,
-        "sort_type": "0",
-        "publish_time": "0",
+        "sort_type": "2" if task_platform == "xiaohongshu" else "0",
+        "publish_time": "180" if task_platform == "xiaohongshu" else "0",
         "skip_recent_hours": 24,
         "comment_max_age_days": 30,
+        "only_target_province": bool(settings.get("only_target_province", True)),
     }
+    if task_platform == "xiaohongshu":
+        raw_ed = str(incoming_config.get("xhs_site_edition") or settings.get("xhs_site_edition") or "cn").strip().lower()
+        defaults["xhs_site_edition"] = raw_ed if raw_ed in VALID_XHS_EDITIONS else "cn"
     config = dict(defaults)
     if target_videos:
         config["target_videos"] = target_videos
-        config["target_video_label"] = _clean_text(target_video_label, 40) or "定向视频"
+        config["target_video_label"] = _clean_text(target_video_label, 40) or ("定向笔记" if task_platform == "xiaohongshu" else "定向视频")
     limits = {
         "max_videos": (1, 200),
         "max_comments": (1, 500),
@@ -4599,7 +4968,7 @@ def create_task(conn: sqlite3.Connection, payload: Dict[str, Any]) -> Dict[str, 
                 config[key] = min(high, max(low, int(incoming_config[key])))
             except (TypeError, ValueError):
                 pass
-    for key in ("include_replies", "wait_captcha"):
+    for key in ("include_replies", "wait_captcha", "only_target_province"):
         if key in incoming_config:
             config[key] = bool(incoming_config[key])
     if "sort_type" in incoming_config:
@@ -4661,12 +5030,14 @@ def create_task(conn: sqlite3.Connection, payload: Dict[str, Any]) -> Dict[str, 
         except (TypeError, ValueError):
             parent_task_id = None
     ts_label = datetime.now().strftime("%m-%d %H:%M")
+    plat_label = PLATFORM_LABELS.get(task_platform, "抖音")
     if target_videos and not keywords:
-        default_name = f"定向挖评 ({len(target_videos)}个视频) · {ts_label}"
+        unit = "篇笔记" if task_platform == "xiaohongshu" else "个视频"
+        default_name = f"{plat_label}定向挖评 ({len(target_videos)}{unit}) · {ts_label}"
     elif target_videos and keywords:
-        default_name = f"抖音采集 + 定向视频 · {ts_label}"
+        default_name = f"{plat_label}采集 + 定向内容 · {ts_label}"
     else:
-        default_name = f"{'演示采集' if mode == 'demo' else '抖音采集'} · {ts_label}"
+        default_name = f"{'演示采集' if mode == 'demo' else f'{plat_label}采集'} · {ts_label}"
     name = _clean_text(payload.get("name"), 80) or default_name
     cursor = conn.execute(
         "INSERT INTO tasks(name, mode, keywords_json, config_json, status, stats_json, "
@@ -5001,6 +5372,14 @@ def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
         scope_params,
     ).fetchone()["c"]
     exported_count = max(0, int(total) - int(unexported_count))
+    dm_restricted_count = conn.execute(
+        f"SELECT COUNT(*) AS c FROM leads l WHERE {scope} AND l.dm_status = 'restricted'",
+        scope_params,
+    ).fetchone()["c"]
+    dm_open_count = conn.execute(
+        f"SELECT COUNT(*) AS c FROM leads l WHERE {scope} AND l.dm_status = 'open'",
+        scope_params,
+    ).fetchone()["c"]
     fit_rows = conn.execute(
         f"SELECT l.school_fit AS fit, COUNT(*) AS c FROM leads l WHERE {scope} AND l.is_noise = 0 AND l.is_creator = 0 GROUP BY l.school_fit",
         scope_params,
@@ -5069,12 +5448,25 @@ def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
         {"name": label, "count": int(year_rows.get(label, 0))}
         for label in year_labels if int(year_rows.get(label, 0)) > 0
     ]
+    platform_rows = {
+        str(row["platform"] or "douyin"): int(row["c"])
+        for row in conn.execute(
+            f"SELECT COALESCE(NULLIF(platform, ''), 'douyin') AS platform, COUNT(*) AS c "
+            f"FROM leads l WHERE {scope} GROUP BY platform",
+            scope_params,
+        )
+    }
+    platforms = [
+        {"platform": p, "label": PLATFORM_LABELS.get(p, p), "count": platform_rows.get(p, 0)}
+        for p in VALID_PLATFORMS
+    ]
     recent_tasks = list_tasks(conn, 5)
     task_batches = [
         {
             "id": t["id"],
             "name": t["name"],
             "mode": t["mode"],
+            "platform": str((t.get("config") or {}).get("platform") or "douyin"),
             "status": t["status"],
             "created_at": t["created_at"],
             "batch_counts": t.get("batch_counts") or {},
@@ -5112,6 +5504,8 @@ def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
             "school_overflow_count": int(school_overflow_count),
             "school_recommended_count": int(school_recommended_count),
             "school_mismatch_count": int(school_mismatch_count),
+            "dm_restricted_count": int(dm_restricted_count),
+            "dm_open_count": int(dm_open_count),
             "today_new": today_new,
             "evidences": evidences,
             "converted": statuses["converted"],
@@ -5119,6 +5513,7 @@ def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
         },
         "grades": grades,
         "statuses": statuses,
+        "platforms": platforms,
         "regions": regions,
         "keywords": keywords,
         "personas": personas,
@@ -5428,6 +5823,8 @@ SETTING_RULES = {
     "keep_days": ("int", 1, 3650),
     "only_target_province": ("bool", None, None),
     "auto_complete_douyin_id": ("bool", None, None),
+    "xhs_site_edition": ("choice", VALID_XHS_EDITIONS, None),
+    "xhs_allow_text_region_fallback": ("bool", None, None),
     "target_school_name": ("text", 1, 60),
     "target_school_aliases": ("text", 0, 300),
     "target_school_city": ("text", 0, 30),
@@ -5473,6 +5870,11 @@ def save_settings(conn: sqlite3.Connection, changes: Dict[str, Any]) -> Dict[str
                 clean[key] = value.strip().lower() in ("1", "true", "yes", "on")
             else:
                 clean[key] = bool(value)
+        elif kind == "choice":
+            choice_val = str(value or "").strip().lower()
+            if choice_val not in (low or ()):
+                raise ServiceError(f"设置项 {key} 取值无效")
+            clean[key] = choice_val
         elif kind == "text":
             text_val = _clean_text(value, int(high or 300))
             if low and len(text_val) < int(low):

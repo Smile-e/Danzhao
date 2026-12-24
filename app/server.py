@@ -25,7 +25,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app import __version__, db, platform_utils, service  # noqa: E402
-from app.config import APP_NAME, DATA_DIR, LOG_DIR, PID_FILE, PROFILE_DIR, SHUTDOWN_FLAG_FILE, WEB_DIR  # noqa: E402
+from app.config import APP_NAME, DATA_DIR, LOG_DIR, PID_FILE, PROFILE_DIR, SHUTDOWN_FLAG_FILE, WEB_DIR, XHS_PROFILE_DIR  # noqa: E402
 from app.demo import seed_demo  # noqa: E402
 
 STATIC_MIME_TYPES = {
@@ -49,6 +49,7 @@ class TaskManager:
         self._lock = threading.Lock()
         self._processes: Dict[int, Tuple[subprocess.Popen, Any]] = {}
         self._login_process: Optional[subprocess.Popen] = None
+        self._xhs_login_process: Optional[subprocess.Popen] = None
         self._lookup_process: Optional[subprocess.Popen] = None
         self._lookup_info: Optional[Dict[str, Any]] = None
         self._last_lookup: Optional[Dict[str, Any]] = None
@@ -58,6 +59,10 @@ class TaskManager:
     def is_login_open(self) -> bool:
         with self._lock:
             return self._login_process is not None and self._login_process.poll() is None
+
+    def is_xhs_login_open(self) -> bool:
+        with self._lock:
+            return self._xhs_login_process is not None and self._xhs_login_process.poll() is None
 
     def is_lookup_open(self) -> bool:
         with self._lock:
@@ -98,18 +103,26 @@ class TaskManager:
         except OSError:
             pass
 
-    def _check_login_closed(self, mode: str) -> None:
+    def _check_login_closed(self, mode: str, task_platform: str = "douyin") -> None:
         # 与 launch_login 共用锁。在提交 queued 状态之前完成检查，禁止登录、单条补全和采集抢占同一配置目录。
-        if mode == "real" and self._login_process is not None and self._login_process.poll() is None:
+        if mode != "real":
+            return
+        if task_platform == "xiaohongshu":
+            if self._xhs_login_process is not None and self._xhs_login_process.poll() is None:
+                raise service.ServiceError(
+                    "小红书登录窗口仍在使用中。请完成登录并关闭雷达弹出的小红书登录窗口，稍后再试。"
+                )
+            return
+        if self._login_process is not None and self._login_process.poll() is None:
             raise service.ServiceError(
                 "抖音登录窗口仍在使用中。请完成登录并关闭雷达弹出的所有登录窗口，稍后再试。无需退出日常浏览器。"
             )
-        if mode == "real" and self._lookup_process is not None and self._lookup_process.poll() is None:
+        if self._lookup_process is not None and self._lookup_process.poll() is None:
             lid = (self._lookup_info or {}).get("lead_id", "")
             raise service.ServiceError(
                 f"正在按需补全线索 #{lid} 的公开抖音号，请等待该单条查询完成后再试。"
             )
-        if mode == "real" and self._batch_process is not None and self._batch_process.poll() is None:
+        if self._batch_process is not None and self._batch_process.poll() is None:
             jid = (self._batch_info or {}).get("job_id", "")
             raise service.ServiceError(
                 f"正在批量补全公开抖音号（任务 #{jid}），请先暂停或等待结束后再试。"
@@ -121,14 +134,80 @@ class TaskManager:
                 task = service.create_retry_task(conn, retry_from)
             else:
                 task = service.create_task(conn, payload)
-            self._check_login_closed(task["mode"])
+            task_platform = str((task.get("config") or {}).get("platform") or "douyin").strip().lower()
+            self._check_login_closed(task["mode"], task_platform)
             return task
 
-    def launch_login(self) -> Dict[str, Any]:
+    @staticmethod
+    def _find_active_real_task(
+        conn: Any,
+        target_platform: str,
+        exclude_task_id: Optional[int] = None,
+    ) -> Optional[int]:
+        sql = (
+            "SELECT id, config_json FROM tasks WHERE mode = 'real' AND ("
+            "status IN ('queued', 'running', 'stopping') "
+            "OR (status = 'waiting_verification' AND finished_at IS NULL)"
+            ")"
+        )
+        params: List[Any] = []
+        if exclude_task_id is not None:
+            sql += " AND id != ?"
+            params.append(int(exclude_task_id))
+        sql += " ORDER BY id DESC"
+        for row in conn.execute(sql, params).fetchall():
+            cfg = json.loads(row["config_json"] or "{}")
+            if str(cfg.get("platform") or "douyin").strip().lower() == target_platform:
+                return int(row["id"])
+        return None
+
+    def launch_login(self, target_platform: str = "douyin", edition: Optional[str] = None) -> Dict[str, Any]:
         import importlib.util
         if importlib.util.find_spec("playwright") is None:
             raise service.ServiceError(f"尚未安装 Playwright，{platform_utils.install_hint_text()}")
+        plat = str(target_platform or "douyin").strip().lower()
+        if plat not in service.VALID_PLATFORMS:
+            raise service.ServiceError("无效的登录平台")
         with self._lock:
+            if plat == "xiaohongshu":
+                if self._xhs_login_process is not None and self._xhs_login_process.poll() is None:
+                    raise service.ServiceError("小红书登录窗口已打开，请在弹出的 Chrome 中完成登录")
+                with db.session() as conn:
+                    active_xhs_id = self._find_active_real_task(conn, "xiaohongshu")
+                    if active_xhs_id is not None:
+                        raise service.ServiceError(f"小红书采集任务 #{active_xhs_id} 正在使用浏览器，请等待结束后再登录")
+                    if edition in service.VALID_XHS_EDITIONS:
+                        db.update_settings(conn, {"xhs_site_edition": edition})
+                    eff_edition = edition if edition in service.VALID_XHS_EDITIONS else str(db.get_settings(conn).get("xhs_site_edition") or "cn")
+                env = platform_utils.subprocess_env(ROOT)
+                log_path = LOG_DIR / "login-xhs.log"
+                log_file = open(log_path, "ab", buffering=0)
+                cmd = [sys.executable, "-X", "utf8", "-u", "-m", "collector.xhs_collector", "--login", "--wait-close", "--edition", eff_edition]
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(ROOT), stdout=log_file, stderr=subprocess.STDOUT, env=env,
+                        **platform_utils.popen_kwargs(new_group=True, hide_console=True),
+                    )
+                except Exception:
+                    log_file.close()
+                    raise service.ServiceError("无法启动小红书 Chrome 登录窗口")
+                self._xhs_login_process = proc
+
+                def _watch_xhs_login(p: subprocess.Popen, fh: Any) -> None:
+                    p.wait()
+                    with self._lock:
+                        if self._xhs_login_process is p:
+                            self._xhs_login_process = None
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_watch_xhs_login, args=(proc, log_file), daemon=True).start()
+                ed_label = "海外版 rednote.com" if eff_edition == "global" else "大陆版 xiaohongshu.com"
+                return {"ok": True, "pid": proc.pid, "platform": "xiaohongshu", "edition": eff_edition, "message": f"已打开小红书 Chrome 登录窗口（{ed_label}），扫码登录后直接关闭该窗口即可保存"}
+
             if self._login_process is not None and self._login_process.poll() is None:
                 raise service.ServiceError("抖音登录窗口已打开，请在弹出的 Chrome 中完成登录")
             if self._lookup_process is not None and self._lookup_process.poll() is None:
@@ -138,14 +217,9 @@ class TaskManager:
                 jid = (self._batch_info or {}).get("job_id", "")
                 raise service.ServiceError(f"正在批量补全公开抖音号（任务 #{jid}），请先暂停或等待结束后再打开登录窗口")
             with db.session() as conn:
-                active_real = conn.execute(
-                    "SELECT id FROM tasks WHERE mode = 'real' AND ("
-                    "status IN ('queued', 'running', 'stopping') "
-                    "OR (status = 'waiting_verification' AND finished_at IS NULL)"
-                    ") LIMIT 1"
-                ).fetchone()
-                if active_real:
-                    raise service.ServiceError(f"真实采集任务 #{active_real['id']} 正在使用浏览器，请等待结束后再登录")
+                active_dy_id = self._find_active_real_task(conn, "douyin")
+                if active_dy_id is not None:
+                    raise service.ServiceError(f"抖音真实采集任务 #{active_dy_id} 正在使用浏览器，请等待结束后再登录")
             env = platform_utils.subprocess_env(ROOT)
             log_path = LOG_DIR / "login.log"
             log_file = open(log_path, "ab", buffering=0)
@@ -162,13 +236,16 @@ class TaskManager:
 
             def _watch_login(p: subprocess.Popen, fh: Any) -> None:
                 p.wait()
+                with self._lock:
+                    if self._login_process is p:
+                        self._login_process = None
                 try:
                     fh.close()
                 except Exception:
                     pass
 
             threading.Thread(target=_watch_login, args=(proc, log_file), daemon=True).start()
-        return {"ok": True, "pid": proc.pid, "message": "已打开 Chrome 登录窗口，扫码登录后直接关闭该窗口即可保存"}
+        return {"ok": True, "pid": proc.pid, "platform": "douyin", "message": "已打开 Chrome 登录窗口，扫码登录后直接关闭该窗口即可保存"}
 
     def launch(self, task_id: int) -> Dict[str, Any]:
         with self._lock:
@@ -177,7 +254,8 @@ class TaskManager:
                 raise service.ServiceError("任务正在运行")
             with db.session() as conn:
                 task = service.get_task(conn, task_id)
-                self._check_login_closed(task["mode"])
+                task_platform = str((task.get("config") or {}).get("platform") or "douyin").strip().lower()
+                self._check_login_closed(task["mode"], task_platform)
                 if service.is_task_active(task) and task["status"] != "queued":
                     raise service.ServiceError("任务当前状态不可启动")
                 log_path = LOG_DIR / f"task-{task_id}.log"
@@ -278,20 +356,16 @@ class TaskManager:
         """重新运行已有任务：重置统计并启动新进程。"""
         with self._lock, db.session() as conn:
             task = service.get_task(conn, task_id)
-            self._check_login_closed(task["mode"])
+            task_platform = str((task.get("config") or {}).get("platform") or "douyin").strip().lower()
+            self._check_login_closed(task["mode"], task_platform)
             if service.is_task_active(task):
                 raise service.ServiceError("任务仍在运行，请先停止")
             if task["mode"] == "real":
-                active_real = conn.execute(
-                    "SELECT id FROM tasks WHERE mode = 'real' AND ("
-                    "status IN ('queued', 'running', 'stopping') "
-                    "OR (status = 'waiting_verification' AND finished_at IS NULL)"
-                    ") AND id != ? ORDER BY id DESC LIMIT 1",
-                    (task_id,),
-                ).fetchone()
-                if active_real:
+                active_real_id = self._find_active_real_task(conn, task_platform, exclude_task_id=task_id)
+                if active_real_id is not None:
+                    plat_label = service.PLATFORM_LABELS.get(task_platform, task_platform)
                     raise service.ServiceError(
-                        f"已有真实采集任务 #{active_real['id']} 正在运行，请等待它结束后再重跑"
+                        f"已有{plat_label}真实采集任务 #{active_real_id} 正在运行，请等待它结束后再重跑"
                     )
             service.update_task(
                 conn, task_id, status="queued", finished=False,
@@ -316,16 +390,11 @@ class TaskManager:
         if importlib.util.find_spec("playwright") is None:
             raise service.ServiceError(f"尚未安装 Playwright，{platform_utils.install_hint_text()}")
         with self._lock:
-            self._check_login_closed("real")
+            self._check_login_closed("real", "douyin")
             with db.session() as conn:
-                active_real = conn.execute(
-                    "SELECT id FROM tasks WHERE mode = 'real' AND ("
-                    "status IN ('queued', 'running', 'stopping') "
-                    "OR (status = 'waiting_verification' AND finished_at IS NULL)"
-                    ") LIMIT 1"
-                ).fetchone()
-                if active_real:
-                    raise service.ServiceError(f"真实采集任务 #{active_real['id']} 正在使用浏览器，请等待结束后再补全")
+                active_real_id = self._find_active_real_task(conn, "douyin")
+                if active_real_id is not None:
+                    raise service.ServiceError(f"抖音真实采集任务 #{active_real_id} 正在使用浏览器，请等待结束后再补全")
                 target = service.mark_identity_lookup_pending(conn, lead_id)
                 lookup_version = int(target.get("lookup_version") or 0)
                 lead_snapshot = service.get_lead(conn, lead_id)
@@ -440,11 +509,12 @@ class TaskManager:
         return {"ok": True, "lead": lead_snapshot, "lookup": dict(info)}
 
     def _maybe_enqueue_auto_identity_batch(self, task_id: int) -> Optional[Dict[str, Any]]:
-        """采集任务结束后检查自动补全开关，满足条件则自动创建并启动批量补全任务。"""
+        """采集任务结束后检查自动补全开关，满足条件则自动创建并启动批量补全任务（仅限抖音采集任务）。"""
         job_id: Optional[int] = None
         with db.session() as conn:
             task = service.get_task(conn, task_id)
-            if task["mode"] != "real" or task["status"] not in ("completed", "partial_success"):
+            task_platform = str((task.get("config") or {}).get("platform") or "douyin").strip().lower()
+            if task_platform != "douyin" or task["mode"] != "real" or task["status"] not in ("completed", "partial_success"):
                 return None
             job = service.create_auto_identity_batch_job(conn, source_task_id=task_id)
             if not job:
@@ -458,21 +528,16 @@ class TaskManager:
             return None
 
     def create_identity_batch(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """创建并启动批量公开抖音号补全任务（与采集任务、登录窗口、单条补全严格互斥）。"""
+        """创建并启动批量公开抖音号补全任务（与抖音采集任务、登录窗口、单条补全严格互斥）。"""
         import importlib.util
         if importlib.util.find_spec("playwright") is None:
             raise service.ServiceError(f"尚未安装 Playwright，{platform_utils.install_hint_text()}")
         with self._lock:
-            self._check_login_closed("real")
+            self._check_login_closed("real", "douyin")
             with db.session() as conn:
-                active_real = conn.execute(
-                    "SELECT id FROM tasks WHERE mode = 'real' AND ("
-                    "status IN ('queued', 'running', 'stopping') "
-                    "OR (status = 'waiting_verification' AND finished_at IS NULL)"
-                    ") LIMIT 1"
-                ).fetchone()
-                if active_real:
-                    raise service.ServiceError(f"真实采集任务 #{active_real['id']} 正在使用浏览器，请等待结束后再批量补全")
+                active_real_id = self._find_active_real_task(conn, "douyin")
+                if active_real_id is not None:
+                    raise service.ServiceError(f"抖音真实采集任务 #{active_real_id} 正在使用浏览器，请等待结束后再批量补全")
                 active_job = service.get_active_identity_batch_job(conn)
                 if active_job:
                     raise service.ServiceError(f"已有批量补全任务 #{active_job['id']} 正在进行，请先暂停或等待结束")
@@ -492,7 +557,7 @@ class TaskManager:
             raise service.ServiceError(f"尚未安装 Playwright，{platform_utils.install_hint_text()}")
         job_id = int(job_id)
         with self._lock:
-            self._check_login_closed("real")
+            self._check_login_closed("real", "douyin")
             with db.session() as conn:
                 conn.execute("BEGIN IMMEDIATE")  # 子进程须在父进程登记 PID 后才能领取任务
                 job = service.get_identity_batch_job(conn, job_id, include_items=False)
@@ -501,14 +566,9 @@ class TaskManager:
                 active_job = service.get_active_identity_batch_job(conn)
                 if active_job and int(active_job["id"]) != job_id:
                     raise service.ServiceError(f"已有批量补全任务 #{active_job['id']} 正在进行，请勿重复启动")
-                active_real = conn.execute(
-                    "SELECT id FROM tasks WHERE mode = 'real' AND ("
-                    "status IN ('queued', 'running', 'stopping') "
-                    "OR (status = 'waiting_verification' AND finished_at IS NULL)"
-                    ") LIMIT 1"
-                ).fetchone()
-                if active_real:
-                    raise service.ServiceError(f"真实采集任务 #{active_real['id']} 正在使用浏览器，请等待结束后再批量补全")
+                active_real_id = self._find_active_real_task(conn, "douyin")
+                if active_real_id is not None:
+                    raise service.ServiceError(f"抖音真实采集任务 #{active_real_id} 正在使用浏览器，请等待结束后再批量补全")
                 now_ts = db.now_iso()
                 log_path = LOG_DIR / f"identity-batch-{job_id}.log"
                 log_file = open(log_path, "ab", buffering=0)
@@ -668,16 +728,11 @@ class TaskManager:
         if importlib.util.find_spec("playwright") is None:
             raise service.ServiceError(f"尚未安装 Playwright，{platform_utils.install_hint_text()}")
         with self._lock:
-            self._check_login_closed("real")
+            self._check_login_closed("real", "douyin")
             with db.session() as conn:
-                active_real = conn.execute(
-                    "SELECT id FROM tasks WHERE mode = 'real' AND ("
-                    "status IN ('queued', 'running', 'stopping') "
-                    "OR (status = 'waiting_verification' AND finished_at IS NULL)"
-                    ") LIMIT 1"
-                ).fetchone()
-                if active_real:
-                    raise service.ServiceError(f"真实采集任务 #{active_real['id']} 正在使用浏览器，请等待结束后再继续批量补全")
+                active_real_id = self._find_active_real_task(conn, "douyin")
+                if active_real_id is not None:
+                    raise service.ServiceError(f"抖音真实采集任务 #{active_real_id} 正在使用浏览器，请等待结束后再继续批量补全")
                 service.resume_identity_batch_job(conn, job_id)
         try:
             return self.launch_identity_batch(job_id)
@@ -692,16 +747,11 @@ class TaskManager:
         if importlib.util.find_spec("playwright") is None:
             raise service.ServiceError(f"尚未安装 Playwright，{platform_utils.install_hint_text()}")
         with self._lock:
-            self._check_login_closed("real")
+            self._check_login_closed("real", "douyin")
             with db.session() as conn:
-                active_real = conn.execute(
-                    "SELECT id FROM tasks WHERE mode = 'real' AND ("
-                    "status IN ('queued', 'running', 'stopping') "
-                    "OR (status = 'waiting_verification' AND finished_at IS NULL)"
-                    ") LIMIT 1"
-                ).fetchone()
-                if active_real:
-                    raise service.ServiceError(f"真实采集任务 #{active_real['id']} 正在使用浏览器，请等待结束后再重试失败项")
+                active_real_id = self._find_active_real_task(conn, "douyin")
+                if active_real_id is not None:
+                    raise service.ServiceError(f"抖音真实采集任务 #{active_real_id} 正在使用浏览器，请等待结束后再重试失败项")
                 service.retry_failed_identity_batch_job(conn, job_id)
         try:
             return self.launch_identity_batch(job_id)
@@ -714,6 +764,7 @@ class TaskManager:
         with self._lock:
             entries = list(self._processes.items())
             login_proc = self._login_process
+            xhs_login_proc = self._xhs_login_process
             lookup_proc = self._lookup_process
             batch_proc = self._batch_process
             batch_job_id = (self._batch_info or {}).get("job_id")
@@ -729,6 +780,8 @@ class TaskManager:
                 pass
         if login_proc is not None and login_proc.poll() is None:
             platform_utils.terminate_process_tree(login_proc, timeout=1.5)
+        if xhs_login_proc is not None and xhs_login_proc.poll() is None:
+            platform_utils.terminate_process_tree(xhs_login_proc, timeout=1.5)
         if lookup_proc is not None and lookup_proc.poll() is None:
             platform_utils.terminate_process_tree(lookup_proc, timeout=1.5)
         if batch_proc is not None and batch_proc.poll() is None:
@@ -879,6 +932,7 @@ class RadarHandler(BaseHTTPRequestHandler):
         if method == "GET" and path == "/api/system":
             import importlib.util
             cookies_path = platform_utils.find_chrome_cookies(PROFILE_DIR)
+            xhs_cookies_path = platform_utils.find_chrome_cookies(XHS_PROFILE_DIR)
             browser_info = platform_utils.detect_browser()
             profile_updated = ""
             if cookies_path is not None:
@@ -886,6 +940,14 @@ class RadarHandler(BaseHTTPRequestHandler):
                     profile_updated = datetime.fromtimestamp(cookies_path.stat().st_mtime).astimezone().isoformat(timespec="seconds")
                 except OSError:
                     profile_updated = ""
+            xhs_profile_updated = ""
+            if xhs_cookies_path is not None:
+                try:
+                    xhs_profile_updated = datetime.fromtimestamp(xhs_cookies_path.stat().st_mtime).astimezone().isoformat(timespec="seconds")
+                except OSError:
+                    xhs_profile_updated = ""
+            with db.session() as conn:
+                xhs_ed = str(db.get_settings(conn).get("xhs_site_edition") or "cn")
             self._json({
                 "ok": True,
                 "version": __version__,
@@ -898,6 +960,11 @@ class RadarHandler(BaseHTTPRequestHandler):
                 "chrome_cookies_exists": cookies_path is not None,
                 "chrome_profile_updated_at": profile_updated,
                 "login_window_open": self.manager.is_login_open(),
+                "xhs_profile_exists": XHS_PROFILE_DIR.exists(),
+                "xhs_cookies_exists": xhs_cookies_path is not None,
+                "xhs_profile_updated_at": xhs_profile_updated,
+                "xhs_login_window_open": self.manager.is_xhs_login_open(),
+                "xhs_site_edition": xhs_ed,
                 "identity_lookup_open": self.manager.is_lookup_open(),
                 "identity_batch_active": self.manager.is_batch_active(),
                 "data_dir": str(DATA_DIR),
@@ -905,7 +972,12 @@ class RadarHandler(BaseHTTPRequestHandler):
             })
             return
         if method == "POST" and path == "/api/system/login":
-            self._json(self.manager.launch_login())
+            self._json(
+                self.manager.launch_login(
+                    target_platform=str(payload.get("platform") or "douyin"),
+                    edition=payload.get("edition"),
+                )
+            )
             return
         if method == "GET" and path == "/api/overview":
             with db.session() as conn:
@@ -1287,8 +1359,9 @@ class RadarHandler(BaseHTTPRequestHandler):
                 self._json({"ok": True})
                 return
         if method == "GET" and path == "/api/watched-videos":
+            plat_param = (query.get("platform") or "").strip().lower() or None
             with db.session() as conn:
-                items = service.list_watched_videos(conn)
+                items = service.list_watched_videos(conn, platform=plat_param)
             self._json({"ok": True, "items": items})
             return
         if method == "POST" and path == "/api/watched-videos":
@@ -1299,6 +1372,7 @@ class RadarHandler(BaseHTTPRequestHandler):
                     raw_input,
                     label=str(payload.get("label") or ""),
                     note=str(payload.get("note") or ""),
+                    platform=str(payload.get("platform") or "douyin"),
                 )
             self._json({"ok": True, **result}, 201)
             return
@@ -1495,6 +1569,13 @@ class RadarHandler(BaseHTTPRequestHandler):
         hide_mismatch_param = query.get("hide_mismatch") if query.get("hide_mismatch") in ("1", "true") else None
         raw_active_days = self._int_param(query, "active_days")
         active_days_param = raw_active_days if raw_active_days and raw_active_days > 0 else None
+        raw_platform = (query.get("platform") or "").strip().lower()
+        platform_param = raw_platform if raw_platform in service.VALID_PLATFORMS else None
+        raw_dm_status = (query.get("dm_status") or "").strip().lower()
+        dm_status_param = raw_dm_status if raw_dm_status in service.VALID_DM_STATUSES else None
+        hide_dm_restricted_param = (
+            query.get("hide_dm_restricted") if query.get("hide_dm_restricted") in ("1", "true") else None
+        )
         filters: Dict[str, Any] = {
             "query": query.get("q") or None,
             "grade": grade_param,
@@ -1503,6 +1584,9 @@ class RadarHandler(BaseHTTPRequestHandler):
             "keyword": query.get("keyword") or None,
             "has_contact": has_contact,
             "data_mode": data_mode,
+            "platform": platform_param,
+            "dm_status": dm_status_param,
+            "hide_dm_restricted": hide_dm_restricted_param,
             # 盲标下不解析自动评分筛选（即便传入非法值也忽略，不因被禁用的筛选报错）
             "min_score": None if blind_mode else self._int_param(query, "min_score"),
             "persona": query.get("persona") or None,

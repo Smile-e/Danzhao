@@ -114,6 +114,9 @@ export function buildFilterParams(
     'hide_mismatch',
     'status',
     'data_mode',
+    'platform',
+    'dm_status',
+    'hide_dm_restricted',
     'has_contact',
     'persona',
     'need_type',
@@ -174,6 +177,9 @@ export function defaultFilters(cleanMode = false): LeadFilters {
     hide_mismatch: '',
     status: '',
     data_mode: '',
+    platform: '',
+    dm_status: '',
+    hide_dm_restricted: '',
     has_contact: '',
     persona: '',
     need_type: '',
@@ -252,6 +258,13 @@ export function addDaysStr(days: number): string {
   dt.setDate(dt.getDate() + days);
   const p = (n: number) => String(n).padStart(2, '0');
   return `${dt.getFullYear()}-${p(dt.getMonth() + 1)}-${p(dt.getDate())}`;
+}
+
+export function adaptXhsUrl(url?: string | null, edition?: string | null): string {
+  const raw = String(url || '').trim();
+  if (!raw) return '';
+  const targetHost = String(edition || '').toLowerCase() === 'global' ? 'www.rednote.com' : 'www.xiaohongshu.com';
+  return raw.replace(/^https?:\/\/(?:www\.)?(?:xiaohongshu\.com|rednote\.com)(?=\/|$|\?)/i, `https://${targetHost}`);
 }
 
 export function resizeLogoFileToDataUrl(file: File): Promise<string> {
@@ -385,12 +398,44 @@ export function parseTargetVideosPreview(rawText: string): Array<{ raw: string; 
   return items;
 }
 
+export function parseXhsNoteTargetsPreview(rawText: string): Array<{ raw: string; normalized: string; kind: string }> {
+  const lines = String(rawText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const seen = new Set<string>();
+  const items: Array<{ raw: string; normalized: string; kind: string }> = [];
+  for (const line of lines) {
+    const urlMatches = line.match(/https?:\/\/[^\s<>"'，。；！？、)）\]】]+/gi);
+    if (urlMatches) {
+      for (const u of urlMatches) {
+        const cleaned = u.replace(/[.,;!?，。；！？)）\]】"']+$/, '');
+        if (!/(xiaohongshu\.com|rednote\.com|xhslink\.com)/i.test(cleaned)) continue;
+        if (!seen.has(cleaned)) {
+          seen.add(cleaned);
+          items.push({ raw: line, normalized: cleaned, kind: /xhslink\.com/i.test(cleaned) ? '短链' : '笔记' });
+        }
+      }
+      continue;
+    }
+    const idMatch = line.match(/^([0-9a-fA-F]{24})$/);
+    if (idMatch) {
+      const normalized = `https://www.xiaohongshu.com/explore/${idMatch[1]}`;
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        items.push({ raw: line, normalized, kind: '笔记ID' });
+      }
+    }
+  }
+  return items;
+}
+
 export const STATUS_META: Record<string, { label: string; color: string; bg: string; border: string }> = {
-  new: { label: '待跟进', color: '#1e4d8c', bg: '#eff5fc', border: '#c7dbf5' },
-  contacted: { label: '已联系', color: '#6b46c1', bg: '#f4f0ff', border: '#dcd0ff' },
-  following: { label: '跟进中', color: '#b45309', bg: '#fffbeb', border: '#fde68a' },
-  converted: { label: '已转化', color: '#15803d', bg: '#f0fdf4', border: '#bbf7d0' },
-  invalid: { label: '无效', color: '#64748b', bg: '#f8fafc', border: '#e2e8f0' },
+  new: { label: '待跟进', color: '#0071e3', bg: 'rgba(0,113,227,0.08)', border: 'rgba(0,113,227,0.2)' },
+  contacted: { label: '已联系', color: '#5856d6', bg: 'rgba(88,86,214,0.09)', border: 'rgba(88,86,214,0.22)' },
+  following: { label: '跟进中', color: '#b25000', bg: '#fff4e5', border: 'rgba(178,80,0,0.22)' },
+  converted: { label: '已转化', color: '#248a3d', bg: '#eaf7ed', border: 'rgba(36,138,61,0.22)' },
+  invalid: { label: '无效', color: '#86868b', bg: '#f5f5f7', border: 'rgba(0,0,0,0.08)' },
 };
 
 export const ANNOTATION_LABELS: Array<{ key: string; label: string; color: string; desc: string }> = [
@@ -403,9 +448,9 @@ export const ANNOTATION_LABELS: Array<{ key: string; label: string; color: strin
 ];
 
 export const SCHOOL_FIT_META: Record<string, { label: string; dot: string; color: string; bg: string }> = {
-  direct: { label: '本校直询', dot: '#c59b3b', color: '#8a6612', bg: '#fdf8e8' },
-  high: { label: '本校高匹配', dot: '#1e4d8c', color: '#173d70', bg: '#edf4fc' },
-  overflow: { label: '竞品溢出', dot: '#0d9488', color: '#115e59', bg: '#ecfdfb' },
-  general: { label: '省内单招', dot: '#94a3b8', color: '#475569', bg: '#f8fafc' },
-  mismatch: { label: '排斥民办/慎跟', dot: '#dc2626', color: '#991b1b', bg: '#fef2f2' },
+  direct: { label: '本校直询', dot: '#b25000', color: '#8a3d00', bg: '#fff4e5' },
+  high: { label: '本校高匹配', dot: '#0071e3', color: '#0071e3', bg: 'rgba(0,113,227,0.08)' },
+  overflow: { label: '竞品溢出', dot: '#248a3d', color: '#1b6e30', bg: '#eaf7ed' },
+  general: { label: '省内单招', dot: '#86868b', color: '#6e6e73', bg: '#f5f5f7' },
+  mismatch: { label: '排斥民办/慎跟', dot: '#d70015', color: '#d70015', bg: '#ffeceb' },
 };

@@ -49,18 +49,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onReloadSystem,
 }) => {
   const [form, setForm] = useState<Partial<SettingsData>>({});
+  const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [includeUnknownCleanup, setIncludeUnknownCleanup] = useState(false);
   const [busyAction, setBusyAction] = useState('');
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (overview?.settings) {
+    if (overview?.settings && !dirty) {
       setForm({ ...overview.settings });
     }
-  }, [overview?.settings]);
+  }, [overview?.settings, dirty]);
 
-  const setField = (k: keyof SettingsData, v: any) => setForm((prev) => ({ ...prev, [k]: v }));
+  const setField = (k: keyof SettingsData, v: any) => {
+    setDirty(true);
+    setForm((prev) => ({ ...prev, [k]: v }));
+  };
 
   const handleSaveSettings = async () => {
     setSaving(true);
@@ -72,6 +76,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           province: form.province || '湖南',
           only_target_province: Boolean(Number(form.only_target_province ?? 1)),
           auto_complete_douyin_id: Boolean(Number(form.auto_complete_douyin_id ?? 0)),
+          xhs_site_edition: form.xhs_site_edition === 'global' ? 'global' : 'cn',
+          xhs_allow_text_region_fallback: Boolean(Number(form.xhs_allow_text_region_fallback ?? 1)),
           grade_a: Number(form.grade_a ?? 50),
           grade_b: Number(form.grade_b ?? 25),
           max_videos_per_keyword: Number(form.max_videos_per_keyword ?? 12),
@@ -88,8 +94,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           target_school_excluded_majors: form.target_school_excluded_majors || '',
         }),
       });
+      setDirty(false);
       message.success('设置已保存，并已同步重算全库线索适配度');
       onSettingsSaved();
+      onReloadSystem();
     } catch (err: any) {
       message.error(err?.message || '保存设置失败');
     } finally {
@@ -105,7 +113,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         method: 'PATCH',
         body: JSON.stringify({ target_school_logo: dataUrl }),
       });
-      setField('target_school_logo', dataUrl);
+      setForm((prev) => ({ ...prev, target_school_logo: dataUrl }));
       message.success('校徽已上传并同步更新至侧边栏');
       onSettingsSaved();
     } catch (err: any) {
@@ -119,7 +127,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         method: 'PATCH',
         body: JSON.stringify({ target_school_logo: '' }),
       });
-      setField('target_school_logo', '');
+      setForm((prev) => ({ ...prev, target_school_logo: '' }));
       message.success('已恢复内置学院徽标');
       onSettingsSaved();
     } catch (err: any) {
@@ -326,6 +334,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
             <Switch checked={Boolean(Number(form.auto_complete_douyin_id ?? 0))} onChange={(v) => setField('auto_complete_douyin_id', v ? 1 : 0)} />
           </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg bg-[#f8fafd] border border-slate-100">
+            <div>
+              <div className="text-[13px] font-semibold text-navy-900">小红书默认站点版本</div>
+              <div className="text-[12px] text-slate-500">国内同事使用默认「大陆版 xiaohongshu.com」；海外环境或 rednote 账号切换为「海外版 rednote.com」。</div>
+            </div>
+            <Select
+              value={form.xhs_site_edition === 'global' ? 'global' : 'cn'}
+              onChange={(v) => setField('xhs_site_edition', v)}
+              style={{ width: 210 }}
+              options={[
+                { value: 'cn', label: '大陆版 (xiaohongshu.com)' },
+                { value: 'global', label: '海外版 (rednote.com)' },
+              ]}
+            />
+          </div>
+
+          <div className="flex items-center justify-between p-3 rounded-lg bg-[#f8fafd] border border-slate-100">
+            <div>
+              <div className="text-[13px] font-semibold text-navy-900">小红书海外版缺 IP 属地时按湖南文本兜底</div>
+              <div className="text-[12px] text-slate-500">海外版 rednote.com 会隐藏评论 IP 属地；开启后若笔记或评论明确提及「{form.province || '湖南'}」且非外省，仍可入池（大陆版与抖音始终严格校 IP）。</div>
+            </div>
+            <Switch checked={Boolean(Number(form.xhs_allow_text_region_fallback ?? 1))} onChange={(v) => setField('xhs_allow_text_region_fallback', v ? 1 : 0)} />
+          </div>
         </div>
 
         <div className="flex justify-end pt-2">
@@ -390,10 +422,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               },
               {
                 k: '抖音登录态',
-                v: system?.chrome_cookies_exists ? (
+                v: system?.login_window_open ? (
+                  <Tag color="processing" className="!m-0">登录窗口打开中…</Tag>
+                ) : system?.chrome_cookies_exists ? (
                   <Tag color="success" className="!m-0">已登录 · {fmtDateTime(system.chrome_profile_updated_at)}</Tag>
                 ) : (
                   <Tag color="warning" className="!m-0">未登录</Tag>
+                ),
+              },
+              {
+                k: '小红书登录态',
+                v: system?.xhs_login_window_open ? (
+                  <Tag color="processing" className="!m-0">登录窗口打开中…</Tag>
+                ) : system?.xhs_cookies_exists ? (
+                  <Tag color="success" className="!m-0">
+                    已登录 ({system.xhs_site_edition === 'global' ? '海外版' : '大陆版'}) · {fmtDateTime(system.xhs_profile_updated_at)}
+                  </Tag>
+                ) : (
+                  <Tag color="warning" className="!m-0">
+                    未登录 ({system?.xhs_site_edition === 'global' ? '海外版' : '大陆版'})
+                  </Tag>
                 ),
               },
             ].map((row) => (
@@ -409,21 +457,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             ghost
             icon={<ExternalLink className="w-4 h-4" />}
             loading={busyAction === 'login'}
+            disabled={Boolean(system?.login_window_open)}
             onClick={() => handleSimplePost('/api/system/login', '已打开 Chrome 登录窗口，扫码后关闭窗口即自动保存', 'login')}
           >
-            一键打开 Chrome 登录抖音
+            {system?.login_window_open ? '抖音登录窗口已打开…' : '一键打开 Chrome 登录抖音'}
           </Button>
-          <div className="p-2.5 rounded-lg bg-[#0b1f3a] text-blue-100 text-[12px] flex items-center justify-between">
+          <Button
+            block
+            icon={<ExternalLink className="w-4 h-4" />}
+            loading={busyAction === 'login_xhs'}
+            disabled={Boolean(system?.xhs_login_window_open)}
+            onClick={async () => {
+              setBusyAction('login_xhs');
+              try {
+                const ed = form.xhs_site_edition === 'global' ? 'global' : 'cn';
+                const res = await api<{ message?: string }>('/api/system/login', {
+                  method: 'POST',
+                  body: JSON.stringify({ platform: 'xiaohongshu', edition: ed }),
+                });
+                message.success(res.message || '已打开小红书 Chrome 登录窗口');
+                onReloadSystem();
+              } catch (err: any) {
+                message.error(err?.message || '无法打开小红书登录窗口');
+              } finally {
+                setBusyAction('');
+              }
+            }}
+          >
+            {system?.xhs_login_window_open
+              ? '小红书登录窗口已打开…'
+              : `一键打开 Chrome 登录小红书（${form.xhs_site_edition === 'global' ? '海外版' : '大陆版'}）`}
+          </Button>
+          <div className="p-2.5 rounded-[10px] bg-[#1d1d1f] text-[#f5f5f7] text-[12px] flex items-center justify-between">
             <span className="inline-flex items-center gap-1.5 font-mono">
-              <Terminal className="w-3.5 h-3.5 text-gold-400" />
-              ./start.sh login
+              <Terminal className="w-3.5 h-3.5 text-[#86868b]" />
+              ./start.sh login / login-xhs
             </span>
             <Button
               size="small"
               type="text"
-              className="!text-gold-200 hover:!text-white"
+              className="!text-[#d2d2d7] hover:!text-white"
               icon={<Copy className="w-3 h-3" />}
-              onClick={() => copyText('./start.sh login').then(() => message.success('已复制登录命令'))}
+              onClick={() => copyText('./start.sh login-xhs').then(() => message.success('已复制小红书登录命令'))}
             >
               复制
             </Button>

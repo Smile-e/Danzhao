@@ -116,6 +116,7 @@ export interface V4ScoreResult {
 export interface LeadItem {
   id: number;
   platform: string;
+  platform_label?: string;
   data_mode: 'real' | 'demo';
   unique_key: string;
   platform_user_id: string;
@@ -163,6 +164,10 @@ export interface LeadItem {
   last_export_batch?: string;
   school_fit?: SchoolFitKey | null;
   rejects_private?: boolean;
+  dm_status?: 'unknown' | 'open' | 'restricted';
+  dm_status_label?: string;
+  dm_status_source?: string;
+  dm_status_note?: string;
   evidence_count?: number;
   latest_text?: string;
   latest_video_url?: string;
@@ -200,6 +205,8 @@ export interface SettingsData {
   keep_days: number | string;
   only_target_province: number | string | boolean;
   auto_complete_douyin_id: number | string | boolean;
+  xhs_site_edition?: 'cn' | 'global' | string;
+  xhs_allow_text_region_fallback?: number | string | boolean;
   target_school_name: string;
   target_school_aliases: string;
   target_school_city: string;
@@ -286,6 +293,8 @@ export interface OverviewData {
     school_overflow_count: number;
     school_recommended_count: number;
     school_mismatch_count: number;
+    dm_restricted_count?: number;
+    dm_open_count?: number;
     today_new: number;
     evidences: number;
     converted: number;
@@ -293,6 +302,7 @@ export interface OverviewData {
   };
   grades: Record<GradeKey, number>;
   statuses: Record<LeadStatusKey, number>;
+  platforms?: Array<{ platform: string; label: string; count: number }>;
   regions: Array<{ region: string; count: number }>;
   keywords: Array<{ keyword: string; count: number }>;
   personas: Array<{ name: string; count: number }>;
@@ -305,6 +315,7 @@ export interface OverviewData {
     id: number;
     name: string;
     mode: string;
+    platform?: string;
     status: string;
     created_at: string;
     batch_counts?: TaskBatchCounts;
@@ -332,6 +343,9 @@ export interface LeadFilters {
   hide_mismatch: string;
   status: string;
   data_mode: string;
+  platform: string;
+  dm_status: string;
+  hide_dm_restricted: string;
   has_contact: string;
   persona: string;
   need_type: string;
@@ -403,6 +417,7 @@ export interface KeywordSuggestion {
 
 export interface WatchedVideoItem {
   id: number;
+  platform?: 'douyin' | 'xiaohongshu' | string;
   video_id: string;
   url: string;
   label?: string;
@@ -424,6 +439,11 @@ export interface SystemInfo {
   chrome_cookies_exists: boolean;
   chrome_profile_updated_at?: string;
   login_window_open: boolean;
+  xhs_profile_exists?: boolean;
+  xhs_cookies_exists?: boolean;
+  xhs_profile_updated_at?: string;
+  xhs_login_window_open?: boolean;
+  xhs_site_edition?: 'cn' | 'global' | string;
   identity_lookup_open: boolean;
   identity_batch_active: boolean;
   data_dir: string;

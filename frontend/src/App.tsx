@@ -34,7 +34,7 @@ import { EvaluationView } from './views/EvaluationView';
 import { ImportView } from './views/ImportView';
 import { SettingsView } from './views/SettingsView';
 
-const { Sider, Header, Content } = Layout;
+const { Sider, Content } = Layout;
 
 const BLIND_KEY = 'danzhao_blind_mode';
 const CLEAN_KEY = 'danzhao_clean_mode';
@@ -43,11 +43,11 @@ const ACTIVE_TASK_STATUSES = new Set(['queued', 'running', 'stopping', 'waiting_
 const VIEW_META: Record<ViewKey, { title: string; subtitle: string }> = {
   leads: {
     title: '线索池',
-    subtitle: '抖音公开评论单招意向识别与跟进工作台',
+    subtitle: '抖音 · 小红书单招意向生源识别与跟进工作台',
   },
   tasks: {
     title: '采集任务',
-    subtitle: '关键词批量扫描、指定视频定向挖评与按批次导出',
+    subtitle: '双平台关键词扫描、定向链接挖评与按批次导出',
   },
   keywords: {
     title: '关键词库',
@@ -177,14 +177,25 @@ export const AppShell: React.FC = () => {
   }, [filters, leadsPage, blindMode]);
 
   const hasRunningTask = useMemo(() => tasks.some((t) => ACTIVE_TASK_STATUSES.has(t.status)), [tasks]);
+  const hasOpenLoginWindow = Boolean(system?.login_window_open || system?.xhs_login_window_open);
+
   useEffect(() => {
     if (!hasRunningTask) return;
     const timer = window.setInterval(() => {
       loadTasks();
       loadOverview();
+      loadSystem();
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [hasRunningTask, loadTasks, loadOverview]);
+  }, [hasRunningTask, loadTasks, loadOverview, loadSystem]);
+
+  useEffect(() => {
+    if (!hasOpenLoginWindow) return;
+    const timer = window.setInterval(() => {
+      loadSystem();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [hasOpenLoginWindow, loadSystem]);
 
   const handleToggleBlindMode = (on: boolean) => {
     setBlindMode(on);
@@ -214,6 +225,7 @@ export const AppShell: React.FC = () => {
 
   const handleReloadAll = (opts?: { refreshEval?: boolean; refreshSample?: boolean }) => {
     loadOverview();
+    loadSystem();
     loadLeads(leadsPage, filters, blindMode);
     loadTasks();
     if (opts?.refreshEval) setEvalRefreshToken((n) => n + 1);
@@ -235,7 +247,7 @@ export const AppShell: React.FC = () => {
   const handleViewTaskLeads = (
     taskId: number,
     scope: 'new' | 'all',
-    opts: { clean: boolean; hideMismatch: boolean },
+    opts: { clean: boolean; hideMismatch: boolean; hideDmRestricted?: boolean },
   ) => {
     const next: LeadFilters = {
       ...defaultFilters(false),
@@ -244,6 +256,7 @@ export const AppShell: React.FC = () => {
       hide_noise: opts.clean ? '1' : '',
       hide_creator: opts.clean ? '1' : '',
       hide_mismatch: opts.hideMismatch ? '1' : '',
+      hide_dm_restricted: opts.hideDmRestricted ? '1' : '',
       page_size: filters.page_size,
     };
     setFilters(next);
@@ -294,7 +307,7 @@ export const AppShell: React.FC = () => {
             label: (
               <span className="flex items-center justify-between w-full">
                 <span>采集任务</span>
-                {hasRunningTask && <Badge status="processing" color="#1d4ed8" />}
+                {hasRunningTask && <Badge status="processing" color="#0071e3" />}
               </span>
             ),
           },
@@ -342,103 +355,112 @@ export const AppShell: React.FC = () => {
   );
 
   return (
-    <Layout className="min-h-screen">
-      {/* Crisp Light Enterprise Sidebar */}
-      <Sider
-        theme="light"
-        width={232}
-        collapsedWidth={68}
-        collapsed={collapsed}
-        className="campus-sider !fixed left-0 top-0 bottom-0 z-50 select-none"
-      >
-        <div className={`h-14 px-4 flex items-center gap-2.5 border-b border-gray-100 ${collapsed ? 'justify-center px-2' : ''}`}>
-          <SchoolCrest logoUrl={schoolLogo} size={32} />
-          {!collapsed && (
-            <div className="min-w-0 leading-tight">
-              <div className="text-[14px] font-semibold text-gray-900 truncate">{schoolName}</div>
-              <div className="text-[11px] text-gray-400 mt-0.5">单招招生工作台</div>
-            </div>
-          )}
-        </div>
-
-        <div className="flex-1 overflow-y-auto py-1">
-          <Menu
-            theme="light"
-            mode="inline"
-            selectedKeys={[view]}
-            items={menuItems}
-            onClick={({ key }) => setView(key as ViewKey)}
-          />
-        </div>
-
-        {/* Minimal Footer */}
-        <div className="px-4 py-3 border-t border-gray-100 text-[11.5px] text-gray-400 space-y-1">
-          {!collapsed ? (
-            <>
-              <div className="flex items-center justify-between text-gray-600 font-medium tabular-nums">
-                <span>{province} · {targetYear} 届</span>
-                {!blindMode && leadScoringVer && (
-                  <span className="text-[11px] text-gray-400 font-mono">{leadScoringVer.version_code}</span>
-                )}
+    <div className="relative min-h-screen">
+      <div className="liquid-backdrop" aria-hidden="true" />
+      <Layout className="relative z-10 min-h-screen !bg-transparent">
+        {/* Floating Apple Liquid Glass Sidebar */}
+        <Sider
+          theme="light"
+          width={236}
+          collapsedWidth={72}
+          collapsed={collapsed}
+          className="campus-sider select-none"
+        >
+          <div className={`h-16 px-4 flex items-center gap-2.5 border-b border-black/[0.05] ${collapsed ? 'justify-center px-2' : ''}`}>
+            <SchoolCrest logoUrl={schoolLogo} size={34} />
+            {!collapsed && (
+              <div className="min-w-0 leading-tight">
+                <div className="text-[13.5px] font-semibold tracking-[-0.015em] text-[#1d1d1f] truncate">{schoolName}</div>
+                <div className="text-[11px] text-[#86868b] mt-0.5">单招招生工作台</div>
               </div>
-              <div className="flex items-center gap-1.5 text-[11px] text-gray-400">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
-                <span>本地离线运行</span>
-              </div>
-            </>
-          ) : (
-            <div className="flex justify-center">
-              <span className="w-2 h-2 rounded-full bg-emerald-500" title="本地离线运行" />
-            </div>
-          )}
-        </div>
-      </Sider>
-
-      <Layout
-        style={{
-          marginLeft: collapsed ? 68 : 232,
-          transition: 'margin-left 0.18s cubic-bezier(0.2, 0, 0, 1)',
-        }}
-      >
-        {/* Minimal Official Topbar */}
-        <Header className="campus-header !h-14 !px-6 flex items-center justify-between gap-4 !leading-normal">
-          <div className="flex items-center gap-3 min-w-0">
-            <Tooltip title={collapsed ? '展开导航' : '收起导航'}>
-              <Button
-                type="text"
-                size="small"
-                icon={collapsed ? <PanelLeftOpen className="w-4 h-4 text-gray-500" /> : <PanelLeftClose className="w-4 h-4 text-gray-500" />}
-                onClick={() => setCollapsed((c) => !c)}
-              />
-            </Tooltip>
-            <div className="flex items-baseline gap-2.5 min-w-0">
-              <h1 className="m-0 text-[16px] font-semibold text-gray-900">{VIEW_META[view].title}</h1>
-              <span className="hidden md:inline text-[12.5px] text-gray-400 truncate">
-                {VIEW_META[view].subtitle}
-              </span>
-            </div>
+            )}
           </div>
 
-          <Space size={8} className="shrink-0">
-            <Button size="middle" icon={<Upload className="w-3.5 h-3.5" />} onClick={() => setView('import')}>
-              导入数据
-            </Button>
-            <Button size="middle" type="primary" icon={<Plus className="w-3.5 h-3.5" />} onClick={() => setView('tasks')}>
-              新建采集
-            </Button>
-          </Space>
-        </Header>
+          <div className="flex-1 overflow-y-auto py-2">
+            <Menu
+              theme="light"
+              mode="inline"
+              selectedKeys={[view]}
+              items={menuItems}
+              onClick={({ key }) => setView(key as ViewKey)}
+            />
+          </div>
 
-        <Content className="p-5 max-w-[1520px] w-full mx-auto space-y-4">
-          {(kpis?.demo || 0) > 0 && (
-            <div className="px-4 py-2 rounded-lg bg-amber-50/70 border border-amber-200/70 flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-amber-900">
-              <span>当前包含 {kpis?.demo} 条演示线索，仅用于体验流程，不代表真实学生。</span>
-              <Space size={8}>
-                <Button size="small" type="text" onClick={() => setView('tasks')}>查看任务</Button>
-                <Button size="small" danger type="text" onClick={handleClearDemo}>清空演示数据</Button>
-              </Space>
-            </div>
-          )}
+          {/* Minimal Liquid Glass Status Footer */}
+          <div className="px-4 py-3.5 border-t border-black/[0.05] text-[11.5px] text-[#86868b] space-y-1.5">
+            {!collapsed ? (
+              <>
+                <div className="flex items-center justify-between text-[#1d1d1f] font-medium tabular-nums">
+                  <span>{province} · {targetYear} 届</span>
+                  {!blindMode && leadScoringVer && (
+                    <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-black/[0.045] text-[#6e6e73] font-mono">
+                      {leadScoringVer.version_code}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 text-[11px] text-[#86868b]">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#34c759] shrink-0" />
+                  <span>本机离线运行</span>
+                </div>
+              </>
+            ) : (
+              <div className="flex justify-center">
+                <span className="w-2 h-2 rounded-full bg-[#34c759]" title="本机离线运行" />
+              </div>
+            )}
+          </div>
+        </Sider>
+
+        <Layout
+          className="!bg-transparent"
+          style={{
+            marginLeft: collapsed ? 100 : 264,
+            transition: 'margin-left 0.22s cubic-bezier(0.2, 0.8, 0.2, 1)',
+          }}
+        >
+          {/* macOS Tahoe Split Floating Liquid Glass Toolbar */}
+          <div className="campus-header-wrap">
+            <header className="campus-header-bar">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Tooltip title={collapsed ? '展开导航' : '收起导航'}>
+                  <button
+                    type="button"
+                    aria-label={collapsed ? '展开导航' : '收起导航'}
+                    className="liquid-glass-orb shrink-0"
+                    onClick={() => setCollapsed((c) => !c)}
+                  >
+                    {collapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
+                  </button>
+                </Tooltip>
+                <div className="liquid-glass-pill h-10 px-4 flex items-center gap-2.5 min-w-0">
+                  <h1 className="m-0 text-[15px] font-semibold tracking-[-0.015em] text-[#1d1d1f] shrink-0">{VIEW_META[view].title}</h1>
+                  <span className="hidden lg:inline text-[12px] text-[#6e6e73] truncate">
+                    {VIEW_META[view].subtitle}
+                  </span>
+                </div>
+              </div>
+
+              <div className="liquid-glass-pill p-1 flex items-center gap-1 shrink-0">
+                <Button size="middle" type="text" className="!px-3.5 text-[#1d1d1f]" icon={<Upload className="w-3.5 h-3.5" />} onClick={() => setView('import')}>
+                  导入数据
+                </Button>
+                <Button size="middle" type="primary" className="!px-4" icon={<Plus className="w-3.5 h-3.5" />} onClick={() => setView('tasks')}>
+                  新建采集
+                </Button>
+              </div>
+            </header>
+          </div>
+
+          <Content className="px-6 pt-5 pb-8 max-w-[1480px] w-full mx-auto space-y-5">
+            {(kpis?.demo || 0) > 0 && (
+              <div className="px-4 py-2.5 rounded-2xl bg-amber-50/75 backdrop-blur-md border border-white/80 shadow-sm flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-amber-900">
+                <span>当前包含 {kpis?.demo} 条演示线索，仅用于体验流程，不代表真实学生。</span>
+                <Space size={8}>
+                  <Button size="small" type="text" onClick={() => setView('tasks')}>查看任务</Button>
+                  <Button size="small" danger type="text" onClick={handleClearDemo}>清空演示数据</Button>
+                </Space>
+              </div>
+            )}
 
           {view === 'leads' && (
             <LeadsView
@@ -533,9 +555,10 @@ export const AppShell: React.FC = () => {
               onReloadSystem={loadSystem}
             />
           )}
-        </Content>
+          </Content>
+        </Layout>
       </Layout>
-    </Layout>
+    </div>
   );
 };
 

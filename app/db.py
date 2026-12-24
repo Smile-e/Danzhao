@@ -126,6 +126,8 @@ def default_settings() -> Dict[str, Any]:
         "keep_days": 90,
         "only_target_province": True,
         "auto_complete_douyin_id": False,
+        "xhs_site_edition": "cn",
+        "xhs_allow_text_region_fallback": True,
         "target_school_name": DEFAULT_TARGET_SCHOOL_NAME,
         "target_school_aliases": DEFAULT_TARGET_SCHOOL_ALIASES,
         "target_school_city": DEFAULT_TARGET_SCHOOL_CITY,
@@ -244,6 +246,9 @@ CREATE TABLE IF NOT EXISTS leads (
     school_fit_reasons_json TEXT NOT NULL DEFAULT '[]',
     matched_majors_json TEXT NOT NULL DEFAULT '[]',
     rejects_private INTEGER NOT NULL DEFAULT 0,
+    dm_status TEXT NOT NULL DEFAULT 'unknown',
+    dm_status_source TEXT NOT NULL DEFAULT '',
+    dm_status_note TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(platform, data_mode, unique_key)
@@ -346,9 +351,10 @@ CREATE TABLE IF NOT EXISTS identity_batch_items (
     UNIQUE(job_id, lead_id)
 );
 
--- 常盯视频清单：持久化本校/竞品高流量抖音视频，支持一键回扫最新评论
+-- 常盯视频/笔记清单：持久化本校/竞品高流量抖音视频或小红书笔记，支持一键回扫最新评论
 CREATE TABLE IF NOT EXISTS watched_videos (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform TEXT NOT NULL DEFAULT 'douyin',
     video_id TEXT NOT NULL DEFAULT '',
     url TEXT NOT NULL,
     unique_key TEXT NOT NULL UNIQUE,
@@ -428,6 +434,9 @@ def init_db() -> None:
             ("school_fit_reasons_json", "school_fit_reasons_json TEXT NOT NULL DEFAULT '[]'"),
             ("matched_majors_json", "matched_majors_json TEXT NOT NULL DEFAULT '[]'"),
             ("rejects_private", "rejects_private INTEGER NOT NULL DEFAULT 0"),
+            ("dm_status", "dm_status TEXT NOT NULL DEFAULT 'unknown'"),
+            ("dm_status_source", "dm_status_source TEXT NOT NULL DEFAULT ''"),
+            ("dm_status_note", "dm_status_note TEXT NOT NULL DEFAULT ''"),
         ])
         _ensure_columns(conn, "evidences", [
             ("platform_comment_id", "platform_comment_id TEXT NOT NULL DEFAULT ''"),
@@ -453,6 +462,10 @@ def init_db() -> None:
             ("run_version", "run_version INTEGER NOT NULL DEFAULT 0"),
             ("claim_version", "claim_version INTEGER NOT NULL DEFAULT 0"),
         ])
+        _ensure_columns(conn, "watched_videos", [
+            ("platform", "platform TEXT NOT NULL DEFAULT 'douyin'"),
+        ])
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_watched_videos_platform ON watched_videos(platform, enabled)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_persona ON leads(persona)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_need ON leads(need_type)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_year ON leads(year_tag)")
@@ -468,6 +481,7 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_first_task ON leads(first_task_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_exported_at ON leads(exported_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_school_fit ON leads(school_fit)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_dm_status ON leads(dm_status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_evidences_keyword ON evidences(keyword)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_evidences_video ON evidences(video_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_evidences_task_lead ON evidences(task_id, lead_id)")

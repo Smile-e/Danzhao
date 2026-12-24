@@ -3,14 +3,35 @@
 @tailwind utilities;
 
 :root {
-  --canvas: #f7f8fa;
+  /* Apple macOS 26 Tahoe · Crisp Clean Canvas + Optical Liquid Glass Chrome */
+  --canvas: #f4f5f7;
   --surface: #ffffff;
-  --border: #e5e7eb;
-  --border-subtle: #f1f3f5;
-  --ink: #111827;
-  --ink-secondary: #4b5563;
-  --ink-muted: #6b7280;
-  --accent: #1d4ed8;
+  --ink: #1d1d1f;
+  --ink-secondary: #6e6e73;
+  --ink-muted: #86868b;
+  --accent: #007aff;
+  --hairline: rgba(0, 0, 0, 0.058);
+
+  /* Crystal-clear neutral Liquid Glass (navigation & floating controls only) */
+  --liquid-glass-bg: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.78) 0%,
+    rgba(255, 255, 255, 0.62) 100%
+  );
+  --liquid-glass-border: rgba(255, 255, 255, 0.92);
+  --liquid-glass-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.72),
+    0 0 0 0.5px rgba(0, 0, 0, 0.055),
+    0 8px 28px rgba(0, 0, 0, 0.06),
+    0 1.5px 4px rgba(0, 0, 0, 0.035);
+
+  /* Pure, crisp Apple white content card */
+  --card-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.025),
+    0 6px 20px rgba(0, 0, 0, 0.028);
+
+  --ease-apple: cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 * {
@@ -20,23 +41,60 @@
 html,
 body,
 #root {
-  height: 100%;
+  min-height: 100%;
   margin: 0;
   padding: 0;
   background: var(--canvas);
   color: var(--ink);
-  font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  caret-color: var(--accent);
+}
+
+::selection {
+  background: rgba(0, 122, 255, 0.16);
+  color: var(--ink);
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
-/* Crisp Light Enterprise Sidebar */
+/* ============================================================
+   Ultra-Clean Neutral Studio Canvas (Zero Pastel Fog)
+   ============================================================ */
+.liquid-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(65% 42% at 50% -8%, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0) 70%),
+    linear-gradient(180deg, #f6f7f9 0%, #f2f4f7 100%);
+}
+
+.ant-layout {
+  background: transparent !important;
+}
+
+/* ============================================================
+   Floating Optical Liquid Glass Sidebar (macOS Tahoe Style)
+   ============================================================ */
 .campus-sider {
-  background: #ffffff !important;
-  border-right: 1px solid #e5e7eb;
+  position: fixed !important;
+  left: 14px !important;
+  top: 14px !important;
+  bottom: 14px !important;
+  height: calc(100vh - 28px) !important;
+  border-radius: 24px !important;
+  overflow: hidden;
+  background: var(--liquid-glass-bg) !important;
+  backdrop-filter: blur(36px) saturate(185%);
+  -webkit-backdrop-filter: blur(36px) saturate(185%);
+  border: 1px solid var(--liquid-glass-border) !important;
+  box-shadow: var(--liquid-glass-shadow);
+  z-index: 50;
 }
 
 .campus-sider .ant-layout-sider-children {
@@ -50,36 +108,300 @@ body,
   border-inline-end: none !important;
 }
 
+.campus-sider .ant-menu-light .ant-menu-item {
+  font-weight: 500;
+  border-radius: 999px !important;
+  transition: background 0.16s var(--ease-apple), box-shadow 0.16s var(--ease-apple), color 0.16s var(--ease-apple);
+}
+
+.campus-sider .ant-menu-light .ant-menu-item:hover:not(.ant-menu-item-selected) {
+  background: rgba(0, 0, 0, 0.04) !important;
+  color: #1d1d1f !important;
+}
+
 .campus-sider .ant-menu-light .ant-menu-item-selected {
   font-weight: 600;
-  color: #111827 !important;
+  color: #007aff !important;
+  background: #ffffff !important;
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.08),
+    0 0 0 0.5px rgba(0, 0, 0, 0.045);
 }
 
 .campus-sider .ant-menu-item-group-title {
   font-size: 11px !important;
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  padding-inline: 18px !important;
-  padding-top: 14px !important;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: #86868b !important;
+  padding-inline: 20px !important;
+  padding-top: 15px !important;
   padding-bottom: 4px !important;
 }
 
-/* Clean Sticky Topbar */
-.campus-header {
+/* ============================================================
+   macOS Tahoe Split Floating Liquid Glass Toolbar
+   ============================================================ */
+.campus-header-wrap {
   position: sticky;
   top: 0;
   z-index: 40;
-  background: rgba(255, 255, 255, 0.94) !important;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  border-bottom: 1px solid #e5e7eb;
+  padding: 14px 24px 0;
+  pointer-events: none;
 }
 
-/* Minimalist Metric Strip (Stripe / Linear style) */
+.campus-header-bar {
+  max-width: 1432px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.liquid-glass-pill {
+  pointer-events: auto;
+  background: var(--liquid-glass-bg);
+  backdrop-filter: blur(32px) saturate(190%);
+  -webkit-backdrop-filter: blur(32px) saturate(190%);
+  border: 1px solid var(--liquid-glass-border);
+  box-shadow: var(--liquid-glass-shadow);
+  border-radius: 999px;
+}
+
+.liquid-glass-orb {
+  pointer-events: auto;
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--liquid-glass-bg);
+  backdrop-filter: blur(32px) saturate(190%);
+  -webkit-backdrop-filter: blur(32px) saturate(190%);
+  border: 1px solid var(--liquid-glass-border);
+  box-shadow: var(--liquid-glass-shadow);
+  color: #48484a;
+  cursor: pointer;
+  transition: background 0.16s var(--ease-apple), color 0.16s var(--ease-apple), transform 0.12s var(--ease-apple);
+}
+
+.liquid-glass-orb:hover {
+  background: rgba(255, 255, 255, 0.94);
+  color: #1d1d1f;
+}
+
+.liquid-glass-orb:active {
+  transform: scale(0.95);
+}
+
+/* ============================================================
+   Crisp Pure-White Apple Content Surfaces (Zero Haze)
+   ============================================================ */
+.apple-card,
+#root .bg-white.rounded-xl,
+#root .bg-white.rounded-\[10px\] {
+  background: #ffffff !important;
+  border: 1px solid var(--hairline) !important;
+  border-radius: 20px !important;
+  box-shadow: var(--card-shadow) !important;
+}
+
+.apple-card-head,
+#root .bg-\[\#fafcff\],
+#root .bg-\[\#f8fbff\],
+#root .bg-\[\#f8fafd\],
+#root .bg-\[\#fbfbfd\] {
+  background: #fbfbfc !important;
+  border-color: rgba(0, 0, 0, 0.05) !important;
+}
+
+.apple-inset-box,
+.liquid-well,
+#root .bg-\[\#f5f5f7\].rounded-xl {
+  background: #f5f6f8 !important;
+  border: 1px solid rgba(0, 0, 0, 0.045) !important;
+  border-radius: 14px !important;
+  box-shadow: none !important;
+}
+
+#root .border-\[\#e4eaf3\],
+#root .border-\[\#eef2f7\],
+#root .border-\[\#dce6f4\],
+#root .border-\[\#e6edf7\],
+#root .border-gray-200,
+#root .border-gray-100,
+#root .border-slate-200\/80 {
+  border-color: rgba(0, 0, 0, 0.055) !important;
+}
+
+/* ============================================================
+   Crisp Apple Buttons, Segmented Controls & Borderless Inputs
+   ============================================================ */
+.ant-btn {
+  border-radius: 999px !important;
+  transition:
+    background 0.16s var(--ease-apple),
+    border-color 0.16s var(--ease-apple),
+    color 0.16s var(--ease-apple),
+    transform 0.12s var(--ease-apple),
+    box-shadow 0.16s var(--ease-apple) !important;
+}
+
+.ant-btn:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+.ant-btn-default:not(.ant-btn-dangerous) {
+  background: rgba(255, 255, 255, 0.92) !important;
+  border: 1px solid rgba(0, 0, 0, 0.09) !important;
+  color: #1d1d1f !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 1px 2px rgba(0, 0, 0, 0.04) !important;
+}
+
+.ant-btn-default:not(.ant-btn-dangerous):hover:not(:disabled) {
+  background: #ffffff !important;
+  border-color: rgba(0, 0, 0, 0.16) !important;
+  color: #1d1d1f !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 2px 6px rgba(0, 0, 0, 0.06) !important;
+}
+
+.ant-btn-primary:not(.ant-btn-background-ghost):not(.ant-btn-dangerous):not(:disabled):not(.ant-btn-disabled) {
+  background: linear-gradient(180deg, #168bff 0%, #007aff 100%) !important;
+  border: 1px solid rgba(0, 102, 214, 0.18) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.36),
+    0 2px 8px rgba(0, 122, 255, 0.22) !important;
+}
+
+.ant-btn-primary:not(.ant-btn-background-ghost):not(.ant-btn-dangerous):hover:not(:disabled):not(.ant-btn-disabled) {
+  background: linear-gradient(180deg, #2193ff 0%, #0071eb 100%) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.42),
+    0 4px 12px rgba(0, 122, 255, 0.28) !important;
+}
+
+.ant-btn-primary:disabled,
+.ant-btn-primary.ant-btn-disabled {
+  background: rgba(120, 120, 128, 0.12) !important;
+  border-color: transparent !important;
+  color: #86868b !important;
+  box-shadow: none !important;
+}
+
+/* Crisp macOS Segmented Pill */
+.ant-segmented {
+  background: rgba(118, 118, 128, 0.10) !important;
+  border-radius: 999px !important;
+  padding: 3px !important;
+}
+
+.ant-segmented .ant-segmented-item {
+  border-radius: 999px !important;
+}
+
+.ant-segmented .ant-segmented-thumb,
+.ant-segmented .ant-segmented-item-selected {
+  border-radius: 999px !important;
+  background: #ffffff !important;
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.10),
+    0 0 0 0.5px rgba(0, 0, 0, 0.04) !important;
+}
+
+/* Borderless Apple Soft-Fill Inputs & Selects (Eliminates Box Clutter) */
+.ant-input-affix-wrapper,
+.ant-input:not(.ant-input-borderless),
+.ant-input-number,
+.ant-select-selector {
+  background: rgba(120, 120, 128, 0.075) !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  transition: background 0.15s var(--ease-apple), border-color 0.15s var(--ease-apple), box-shadow 0.15s var(--ease-apple) !important;
+}
+
+.ant-input-affix-wrapper {
+  border-radius: 999px !important;
+  padding-inline: 12px !important;
+}
+
+.ant-input-affix-wrapper > input.ant-input,
+.ant-input-affix-wrapper > input.ant-input:hover,
+.ant-input-affix-wrapper > input.ant-input:focus {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+.ant-input-affix-wrapper:hover,
+.ant-input:not(.ant-input-borderless):hover,
+.ant-input-number:hover,
+.ant-select:not(.ant-select-disabled):hover .ant-select-selector {
+  background: rgba(120, 120, 128, 0.115) !important;
+  border-color: transparent !important;
+}
+
+.ant-input-affix-wrapper-focused,
+.ant-input:not(.ant-input-borderless):focus,
+.ant-input-number-focused,
+.ant-select-focused .ant-select-selector {
+  background: #ffffff !important;
+  border-color: #007aff !important;
+  box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.15) !important;
+}
+
+.ant-input::placeholder,
+.ant-select-selection-placeholder {
+  color: #6e6e73 !important;
+}
+
+/* Crisp Table Header */
+.ant-table-wrapper .ant-table-thead > tr > th {
+  background: #fafafa !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.01em;
+  color: #6e6e73 !important;
+  white-space: nowrap;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.055) !important;
+}
+
+/* Floating Optical Liquid Glass Popups, Dropdowns, Modals */
+.ant-select-dropdown,
+.ant-dropdown-menu,
+.ant-popover-inner,
+.ant-modal-content {
+  background: rgba(255, 255, 255, 0.84) !important;
+  backdrop-filter: blur(36px) saturate(190%) !important;
+  -webkit-backdrop-filter: blur(36px) saturate(190%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.94) !important;
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 0 0 0.5px rgba(0, 0, 0, 0.06),
+    0 18px 44px rgba(0, 0, 0, 0.11) !important;
+}
+
+.ant-select-dropdown {
+  border-radius: 14px !important;
+  padding: 4px !important;
+}
+
+.ant-select-dropdown .ant-select-item {
+  border-radius: 8px !important;
+}
+
+/* ============================================================
+   Crisp Apple Metric Strip (4-cell continuous white surface)
+   ============================================================ */
 .metric-strip-shell {
   background: #ffffff;
-  border: 1px solid #e5e7eb;
-  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 20px;
+  box-shadow: var(--card-shadow);
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   overflow: hidden;
@@ -94,11 +416,11 @@ body,
 .metric-strip-item {
   background: transparent;
   border: 0;
-  border-right: 1px solid #f1f3f5;
-  padding: 16px 20px;
+  border-right: 1px solid rgba(0, 0, 0, 0.05);
+  padding: 20px 24px;
   text-align: left;
   cursor: pointer;
-  transition: background-color 0.14s ease;
+  transition: background 0.16s var(--ease-apple);
 }
 
 .metric-strip-item:last-child {
@@ -110,59 +432,96 @@ body,
 }
 
 .metric-strip-item.active {
-  background: #f8fafc;
-  box-shadow: inset 0 -2px 0 #1d4ed8;
+  background: rgba(0, 122, 255, 0.032);
 }
 
-/* Understated Grade Badges (keep semantic classes for contract & styling) */
+/* ============================================================
+   Crisp Segmented Quick-Filter Rail & Pills
+   ============================================================ */
+.liquid-pill-rail {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(118, 118, 128, 0.08);
+}
+
+.liquid-pill {
+  background: transparent;
+  color: #6e6e73;
+  border: 0;
+  transition: background 0.16s var(--ease-apple), color 0.16s var(--ease-apple), box-shadow 0.16s var(--ease-apple);
+}
+
+.liquid-pill:hover {
+  color: #1d1d1f;
+}
+
+.liquid-pill.active {
+  background: #ffffff;
+  color: #1d1d1f;
+  font-weight: 600;
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.09),
+    0 0 0 0.5px rgba(0, 0, 0, 0.04);
+}
+
+/* ============================================================
+   Apple Pill Grade Badges (S / A / B / C)
+   ============================================================ */
 .grade-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 22px;
-  height: 20px;
-  padding: 0 6px;
-  border-radius: 4px;
+  min-width: 24px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
   font-size: 11.5px;
   font-weight: 600;
   line-height: 1;
   font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
 }
 
 .grade-S {
-  background: #111827;
+  background: #1d1d1f;
   color: #ffffff;
-  border: 1px solid #111827;
+  border: 1px solid #1d1d1f;
 }
 
 .grade-A {
-  background: #eff6ff;
-  color: #1d4ed8;
-  border: 1px solid #dbeafe;
+  background: rgba(0, 122, 255, 0.1);
+  color: #007aff;
+  border: 1px solid rgba(0, 122, 255, 0.18);
 }
 
 .grade-B {
-  background: #f8fafc;
-  color: #374151;
-  border: 1px solid #e5e7eb;
+  background: #f2f2f7;
+  color: #3a3a3c;
+  border: 1px solid rgba(0, 0, 0, 0.06);
 }
 
 .grade-C {
-  background: #f9fafb;
-  color: #9ca3af;
-  border: 1px solid #f3f4f6;
+  background: #f5f5f7;
+  color: #86868b;
+  border: 1px solid rgba(0, 0, 0, 0.04);
 }
 
-/* Quiet Blind Banner & Evaluation Layout */
+/* ============================================================
+   Quiet Blind Banner & Evaluation Layout
+   ============================================================ */
 .blind-banner {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 14px;
-  border-radius: 8px;
-  background: #fffbeb;
-  border: 1px solid #fde68a;
-  color: #92400e;
+  padding: 12px 18px;
+  border-radius: 16px;
+  background: #fff9ee;
+  border: 1px solid rgba(178, 80, 0, 0.15);
+  color: #8a3d00;
   font-size: 13px;
 }
 
@@ -170,41 +529,42 @@ body,
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1px 7px;
-  border-radius: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
   font-size: 12px;
   font-weight: 500;
 }
 
 .annotation-option {
-  border: 1px solid #e5e7eb;
-  border-radius: 8px;
-  padding: 10px 12px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 14px;
+  padding: 11px 14px;
   cursor: pointer;
-  transition: border-color 0.14s ease, background-color 0.14s ease;
+  transition: border-color 0.16s var(--ease-apple), background 0.16s var(--ease-apple), box-shadow 0.16s var(--ease-apple);
   background: #ffffff;
 }
 
 .annotation-option:hover {
-  border-color: #cbd5e1;
+  border-color: rgba(0, 0, 0, 0.16);
   background: #fafafa;
 }
 
 .annotation-option.selected {
-  border-color: #1d4ed8;
-  background: #f8fbff;
+  border-color: #007aff;
+  background: rgba(0, 122, 255, 0.045);
+  box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.12);
 }
 
 .eval-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 12px;
+  gap: 14px;
 }
 
 .eval-progress-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 12px;
+  gap: 14px;
 }
 
 .scoring-top-grid {
@@ -228,14 +588,14 @@ body,
 
 .matrix-table th,
 .matrix-table td {
-  border: 1px solid #e5e7eb;
-  padding: 7px 10px;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  padding: 8px 10px;
   text-align: center;
 }
 
 .matrix-table th {
   background: #fafafa;
-  color: #4b5563;
+  color: #6e6e73;
   font-weight: 600;
 }
 
@@ -245,7 +605,27 @@ body,
   gap: 8px;
 }
 
-/* Clean White Dossier Drawer */
+/* ============================================================
+   Floating Optical Liquid Glass Inspector Sheet (LeadDossierDrawer)
+   ============================================================ */
+.dossier-drawer .ant-drawer-content-wrapper {
+  padding: 14px;
+  box-shadow: none !important;
+}
+
+.dossier-drawer .ant-drawer-content {
+  border-radius: 24px !important;
+  background: rgba(246, 247, 249, 0.94) !important;
+  backdrop-filter: blur(40px) saturate(190%) !important;
+  -webkit-backdrop-filter: blur(40px) saturate(190%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.96) !important;
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 0 0 0.5px rgba(0, 0, 0, 0.06),
+    -12px 12px 44px rgba(0, 0, 0, 0.14) !important;
+  overflow: hidden;
+}
+
 .dossier-drawer .ant-drawer-header {
   display: none;
 }
@@ -254,38 +634,44 @@ body,
   padding: 0;
   display: flex;
   flex-direction: column;
-  background: #f7f8fa;
+  background: transparent !important;
 }
 
 .dossier-header {
-  background: #ffffff;
-  color: #111827;
-  border-bottom: 1px solid #e5e7eb;
-  padding: 18px 22px 16px;
+  background: rgba(255, 255, 255, 0.82);
+  backdrop-filter: saturate(185%) blur(24px);
+  -webkit-backdrop-filter: saturate(185%) blur(24px);
+  color: #1d1d1f;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+  padding: 20px 24px 16px;
 }
 
 /* Subtle row action reveal */
 .lead-row-actions {
-  opacity: 0.25;
-  transition: opacity 0.14s ease;
+  opacity: 0.3;
+  transition: opacity 0.16s var(--ease-apple);
 }
 
 .ant-table-row:hover .lead-row-actions {
   opacity: 1;
 }
 
-/* Restrained scrollbar */
+/* Subtle macOS-style overlay scrollbars */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(156, 163, 175, 0.35);
+  background: rgba(0, 0, 0, 0.16);
   border-radius: 99px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(107, 114, 128, 0.55);
+  background: rgba(0, 0, 0, 0.32);
+  border: 2px solid transparent;
+  background-clip: padding-box;
 }

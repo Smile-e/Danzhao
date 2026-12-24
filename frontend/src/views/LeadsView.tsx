@@ -20,6 +20,8 @@ import {
   Download,
   ExternalLink,
   Filter,
+  MessageSquare,
+  MessageSquareOff,
   Phone,
   RefreshCw,
   RotateCcw,
@@ -35,6 +37,7 @@ import {
   ANNOTATION_LABELS,
   SCHOOL_FIT_META,
   STATUS_META,
+  adaptXhsUrl,
   api,
   buildFilterParams,
   copyText,
@@ -66,7 +69,7 @@ interface LeadsViewProps {
 }
 
 function avatarTone(): string {
-  return 'bg-gray-100 text-gray-600 border border-gray-200/80';
+  return 'bg-[#f2f2f7] text-[#1d1d1f] border border-black/[0.06]';
 }
 
 export const LeadsView: React.FC<LeadsViewProps> = ({
@@ -98,6 +101,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
 
   const kpis = overview?.kpis;
   const targetYear = String(overview?.settings?.target_year || '2027');
+  const xhsEdition = String(overview?.settings?.xhs_site_edition || 'cn');
   const inTrash = filters.deleted === '1';
 
   // Determine active quick tab
@@ -148,6 +152,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
       'annotation',
       'annotation_label',
       'douyin_id_status',
+      'dm_status',
       'active_days',
     ];
     return keys.filter((k) => Boolean(filters[k])).length + (filters.exact_douyin_id ? 1 : 0);
@@ -181,6 +186,20 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
     }
   };
 
+  const handleToggleDmRestricted = async (row: LeadItem) => {
+    const nextDm = row.dm_status === 'restricted' ? 'open' : 'restricted';
+    try {
+      await api(`/api/leads/${row.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ dm_status: nextDm }),
+      });
+      message.success(nextDm === 'restricted' ? '已标记为「关私信/受限」' : '已标记为「可私信」');
+      onReloadAll();
+    } catch (err: any) {
+      message.error(err?.message || '更新私信状态失败');
+    }
+  };
+
   const handleQuickTrash = async (leadId: number) => {
     try {
       await api(`/api/leads/${leadId}`, { method: 'DELETE' });
@@ -194,8 +213,12 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
 
   const handleQuickRestore = async (ids: number[]) => {
     try {
-      await api('/api/leads/restore', { method: 'POST', body: JSON.stringify({ ids }) });
-      message.success(`已恢复 ${ids.length} 条线索`);
+      const res = await api<{ affected?: number }>('/api/leads/restore', {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      });
+      const count = res.affected ?? ids.length;
+      message.success(`已恢复 ${count} 条线索`);
       setSelectedRowKeys([]);
       onReloadAll();
     } catch (err: any) {
@@ -205,8 +228,21 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
 
   const handlePurge = async (ids: number[]) => {
     try {
-      await api('/api/leads/trash/purge', { method: 'POST', body: JSON.stringify({ ids }) });
-      message.success(`已彻底删除 ${ids.length} 条线索`);
+      const res = inTrash
+        ? await api<{ affected?: number }>('/api/leads/trash/purge', {
+            method: 'POST',
+            body: JSON.stringify({ ids }),
+          })
+        : await api<{ affected?: number }>('/api/leads/bulk', {
+            method: 'POST',
+            body: JSON.stringify({ ids, action: 'force_delete' }),
+          });
+      const count = res.affected ?? 0;
+      if (count > 0) {
+        message.success(`已彻底删除 ${count} 条线索`);
+      } else {
+        message.warning('未找到可删除的线索，请刷新后重试');
+      }
       setSelectedRowKeys([]);
       onReloadAll();
     } catch (err: any) {
@@ -216,8 +252,8 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
 
   const handleEmptyTrash = async () => {
     try {
-      const res = await api<{ purged?: number; deleted?: number }>('/api/leads/trash/empty', { method: 'POST' });
-      message.success(`已清空回收站（${res.purged ?? res.deleted ?? 0} 条）`);
+      const res = await api<{ affected?: number; purged?: number; deleted?: number }>('/api/leads/trash/empty', { method: 'POST' });
+      message.success(`已清空回收站（${res.affected ?? res.purged ?? res.deleted ?? 0} 条）`);
       setSelectedRowKeys([]);
       onReloadAll();
     } catch (err: any) {
@@ -248,6 +284,28 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
         key: 'task',
         label: `批次：#${filters.task_id}${found ? ` ${found.name}` : ''}（${filters.task_scope === 'all' ? '全部命中' : '仅新增'}）`,
         clear: () => onChangeFilters({ task_id: '', task_scope: 'new' }),
+      });
+    }
+    if (filters.platform) {
+      chips.push({
+        key: 'platform',
+        label: `平台：${filters.platform === 'xiaohongshu' ? '小红书' : '抖音'}`,
+        clear: () => onChangeFilters({ platform: '' }),
+      });
+    }
+    if (filters.dm_status) {
+      const dmLabels: Record<string, string> = { open: '可私信', restricted: '关私信/受限', unknown: '未检测' };
+      chips.push({
+        key: 'dm_status',
+        label: `私信：${dmLabels[filters.dm_status] || filters.dm_status}`,
+        clear: () => onChangeFilters({ dm_status: '' }),
+      });
+    }
+    if (filters.hide_dm_restricted === '1') {
+      chips.push({
+        key: 'hide_dm_restricted',
+        label: '已排除：关私信/受限',
+        clear: () => onChangeFilters({ hide_dm_restricted: '' }),
       });
     }
     if (filters.region) {
@@ -291,7 +349,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
             <div className="flex items-start gap-2.5 min-w-0">
               <div
                 onClick={() => { setDrawerLeadId(row.id); setDrawerOpen(true); }}
-                className={`w-7 h-7 rounded-md flex items-center justify-center font-medium text-[12px] shrink-0 cursor-pointer mt-0.5 ${avatarTone()}`}
+                className={`w-8 h-8 rounded-full flex items-center justify-center font-medium text-[12px] shrink-0 cursor-pointer mt-0.5 ${avatarTone()}`}
               >
                 {initials}
               </div>
@@ -300,10 +358,16 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                   <button
                     type="button"
                     onClick={() => { setDrawerLeadId(row.id); setDrawerOpen(true); }}
-                    className="p-0 bg-transparent border-0 text-left font-medium text-[13.5px] text-gray-900 hover:text-blue-700 truncate max-w-[138px] cursor-pointer"
+                    className="p-0 bg-transparent border-0 text-left font-medium text-[13.5px] text-[#1d1d1f] hover:text-[#0071e3] truncate max-w-[116px] cursor-pointer"
                   >
-                    {row.nickname || '抖音用户'}
+                    {row.nickname || (row.platform === 'xiaohongshu' ? '小红书用户' : '抖音用户')}
                   </button>
+                  <Tag
+                    color={row.platform === 'xiaohongshu' ? 'red' : 'default'}
+                    className="!m-0 !px-1 !py-0 !text-[10px] !leading-[16px] shrink-0"
+                  >
+                    {row.platform === 'xiaohongshu' ? '小红书' : '抖音'}
+                  </Tag>
                   {row.is_exported && (
                     <Tooltip title={row.last_export_batch || '已导出'}>
                       <span className="text-[10.5px] text-gray-400 shrink-0">· 已导</span>
@@ -311,7 +375,11 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                   )}
                 </div>
                 <div className="flex items-center gap-1.5 mt-0.5 text-[11.5px] text-slate-500">
-                  {row.douyin_id ? (
+                  {row.platform === 'xiaohongshu' ? (
+                    <span className="text-slate-400">
+                      {row.profile_url ? '小红书主页' : '小红书评论'}
+                    </span>
+                  ) : row.douyin_id ? (
                     <button
                       type="button"
                       onClick={async (e) => {
@@ -329,12 +397,12 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                   )}
                   {row.profile_url && (
                     <a
-                      href={row.profile_url}
+                      href={row.platform === 'xiaohongshu' ? adaptXhsUrl(row.profile_url, xhsEdition) : row.profile_url}
                       target="_blank"
                       rel="noreferrer"
                       onClick={(e) => e.stopPropagation()}
                       className="text-slate-400 hover:text-navy-600"
-                      title="打开抖音主页"
+                      title={row.platform === 'xiaohongshu' ? `打开小红书主页（${xhsEdition === 'global' ? '海外版' : '大陆版'}）` : '打开抖音主页'}
                     >
                       <ExternalLink className="w-3 h-3" />
                     </a>
@@ -376,14 +444,14 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
       {
         title: '人工标注',
         key: 'annotation',
-        width: 98,
+        width: 96,
         render: (_, row) => {
           if (!row.annotation) {
             return (
               <button
                 type="button"
                 onClick={() => { setDrawerLeadId(row.id); setDrawerOpen(true); }}
-                className="text-[12px] text-slate-400 hover:text-navy-600 bg-transparent border-0 p-0 cursor-pointer"
+                className="text-[12px] text-slate-400 hover:text-navy-600 bg-transparent border-0 p-0 cursor-pointer whitespace-nowrap"
               >
                 待标注
               </button>
@@ -391,7 +459,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
           }
           const meta = ANNOTATION_LABELS.find((l) => l.key === row.annotation?.label);
           return (
-            <Tag color={meta?.color || 'default'} className="!m-0 !text-[11.5px] cursor-pointer" onClick={() => { setDrawerLeadId(row.id); setDrawerOpen(true); }}>
+            <Tag color={meta?.color || 'default'} className="!m-0 !text-[11.5px] cursor-pointer whitespace-nowrap" onClick={() => { setDrawerLeadId(row.id); setDrawerOpen(true); }}>
               {row.annotation.label_text || meta?.label || row.annotation.label}
             </Tag>
           );
@@ -446,6 +514,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
       {
         title: '代表评论与来源',
         key: 'comment',
+        width: 240,
         render: (_, row) => (
           <div
             className="min-w-0 cursor-pointer group"
@@ -454,10 +523,10 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
             <div className="text-[13px] text-slate-800 group-hover:text-navy-700 line-clamp-2 leading-snug">
               {row.latest_text || '—'}
             </div>
-            <div className="mt-1 flex items-center gap-2 text-[11.5px] text-slate-400">
-              {row.ip_location && <span>{row.ip_location}</span>}
-              {row.source_keyword && <span className="truncate max-w-[160px]">#{row.source_keyword}</span>}
-              {(row.evidence_count || 0) > 1 && <span>共 {row.evidence_count} 条评论</span>}
+            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-slate-400">
+              {row.ip_location && <span className="whitespace-nowrap shrink-0">{row.ip_location}</span>}
+              {row.source_keyword && <span className="truncate max-w-[150px]">#{row.source_keyword}</span>}
+              {(row.evidence_count || 0) > 1 && <span className="whitespace-nowrap shrink-0">共 {row.evidence_count} 条评论</span>}
             </div>
           </div>
         ),
@@ -496,14 +565,28 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
       {
         title: '最近活跃',
         key: 'active',
-        width: 96,
+        width: 102,
         render: (_, row) => (
-          <div className="text-[12px] text-slate-500 tabular-nums">
+          <div className="text-[12px] text-slate-500 tabular-nums space-y-0.5 whitespace-nowrap">
             <div>{fmtRelative(row.last_active_at || row.last_seen)}</div>
             {row.has_contact && (
-              <span className="inline-flex items-center gap-0.5 text-[11px] text-emerald-700 mt-0.5">
+              <span className="inline-flex items-center gap-0.5 text-[11px] text-emerald-700">
                 <Phone className="w-2.5 h-2.5" /> 有联系
               </span>
+            )}
+            {row.dm_status === 'restricted' && (
+              <Tooltip title={row.dm_status_note || '关私信 / 需互关'}>
+                <span className="inline-flex items-center gap-0.5 text-[11px] text-[#d70015] font-medium">
+                  <MessageSquareOff className="w-2.5 h-2.5" /> 关私信
+                </span>
+              </Tooltip>
+            )}
+            {row.dm_status === 'open' && (
+              <Tooltip title={row.dm_status_note || '可私信'}>
+                <span className="inline-flex items-center gap-0.5 text-[11px] text-[#248a3d]">
+                  <MessageSquare className="w-2.5 h-2.5" /> 可私信
+                </span>
+              </Tooltip>
             )}
           </div>
         ),
@@ -511,10 +594,10 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
       {
         title: '',
         key: 'actions',
-        width: 66,
+        width: 84,
         align: 'right',
         render: (_, row) => (
-          <div className="lead-row-actions flex items-center justify-end gap-1">
+          <div className="lead-row-actions flex items-center justify-end gap-0.5">
             {inTrash ? (
               <>
                 <Tooltip title="恢复线索">
@@ -530,22 +613,41 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                 </Popconfirm>
               </>
             ) : (
-              <Popconfirm
-                title="移入回收站？"
-                description="下次采集同一用户不会复活"
-                onConfirm={() => handleQuickTrash(row.id)}
-              >
-                <Tooltip title="移入回收站">
-                  <Button type="text" size="small" danger icon={<Trash2 className="w-3.5 h-3.5" />} />
+              <>
+                <Tooltip title={row.dm_status === 'restricted' ? '取消关私信（标为可私信）' : '标为关私信/需互关'}>
+                  <Button
+                    type="text"
+                    size="small"
+                    icon={
+                      row.dm_status === 'restricted' ? (
+                        <MessageSquare className="w-3.5 h-3.5 text-[#248a3d]" />
+                      ) : (
+                        <MessageSquareOff className="w-3.5 h-3.5 text-[#86868b]" />
+                      )
+                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleToggleDmRestricted(row);
+                    }}
+                  />
                 </Tooltip>
-              </Popconfirm>
+                <Popconfirm
+                  title="移入回收站？"
+                  description="下次采集同一用户不会复活"
+                  onConfirm={() => handleQuickTrash(row.id)}
+                >
+                  <Tooltip title="移入回收站">
+                    <Button type="text" size="small" danger icon={<Trash2 className="w-3.5 h-3.5" />} />
+                  </Tooltip>
+                </Popconfirm>
+              </>
             )}
           </div>
         ),
       },
     ];
     return cols;
-  }, [blindMode, inTrash]);
+  }, [blindMode, inTrash, xhsEdition]);
 
   const majorOptions = useMemo(
     () =>
@@ -574,18 +676,18 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
         </div>
       )}
 
-      {/* Minimalist Unified Metric Strip (Stripe / Linear style) */}
+      {/* Apple Unified Metric Strip */}
       <div className="metric-strip-shell">
         <button
           type="button"
           onClick={() => applyQuick('all')}
           className={`metric-strip-item ${activeQuick === 'all' && !filters.grade ? 'active' : ''}`}
         >
-          <div className="text-[12px] font-medium text-gray-500">在库线索总数</div>
-          <div className="mt-1.5 text-[26px] font-semibold text-gray-900 leading-none tabular-nums">
+          <div className="text-[12px] font-medium text-[#6e6e73]">在库线索总数</div>
+          <div className="mt-2 text-[28px] font-semibold tracking-[-0.025em] text-[#1d1d1f] leading-none tabular-nums">
             {kpis?.total ?? 0}
           </div>
-          <div className="mt-2 text-[12px] text-gray-400 tabular-nums">
+          <div className="mt-2.5 text-[12px] text-[#86868b] tabular-nums">
             有效在库 {kpis?.real ?? kpis?.total ?? 0} 条
             {overview?.ip_scope?.only_target_province && (kpis?.excluded_region || 0) > 0
               ? ` · 已滤外省 ${kpis?.excluded_region}`
@@ -599,11 +701,11 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
           onClick={() => onReplaceFilters({ ...defaultFilters(cleanMode), grade: 'S,A', page_size: filters.page_size })}
           className={`metric-strip-item disabled:opacity-60 ${filters.grade === 'S,A' ? 'active' : ''}`}
         >
-          <div className="text-[12px] font-medium text-gray-500">S+A 核心高意向</div>
-          <div className="mt-1.5 text-[26px] font-semibold text-blue-700 leading-none tabular-nums">
+          <div className="text-[12px] font-medium text-[#6e6e73]">S+A 核心高意向</div>
+          <div className="mt-2 text-[28px] font-semibold tracking-[-0.025em] text-[#0071e3] leading-none tabular-nums">
             {blindMode ? '—' : kpis?.grade_sa ?? 0}
           </div>
-          <div className="mt-2 text-[12px] text-gray-400 tabular-nums">
+          <div className="mt-2.5 text-[12px] text-[#86868b] tabular-nums">
             {blindMode
               ? '盲标模式已隐藏自动分层'
               : `S 级 ${kpis?.grade_s ?? 0} · A 级 ${kpis?.grade_a ?? 0} · B 类 ${kpis?.grade_b ?? 0}`}
@@ -615,11 +717,11 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
           onClick={() => applyQuick('contact')}
           className={`metric-strip-item ${filters.has_contact === '1' ? 'active' : ''}`}
         >
-          <div className="text-[12px] font-medium text-gray-500">留有联系方式</div>
-          <div className="mt-1.5 text-[26px] font-semibold text-gray-900 leading-none tabular-nums">
+          <div className="text-[12px] font-medium text-[#6e6e73]">留有联系方式</div>
+          <div className="mt-2 text-[28px] font-semibold tracking-[-0.025em] text-[#1d1d1f] leading-none tabular-nums">
             {kpis?.has_contact ?? kpis?.contact_count ?? 0}
           </div>
-          <div className="mt-2 text-[12px] text-gray-400">公开提取与人工补录</div>
+          <div className="mt-2.5 text-[12px] text-[#86868b]">公开提取与人工补录</div>
         </button>
 
         <button
@@ -627,11 +729,11 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
           onClick={() => onChangeFilters({ sort: 'created_at' })}
           className="metric-strip-item"
         >
-          <div className="text-[12px] font-medium text-gray-500">今日新增线索</div>
-          <div className="mt-1.5 text-[26px] font-semibold text-gray-900 leading-none tabular-nums">
+          <div className="text-[12px] font-medium text-[#6e6e73]">今日新增线索</div>
+          <div className="mt-2 text-[28px] font-semibold tracking-[-0.025em] text-[#1d1d1f] leading-none tabular-nums">
             {kpis?.today_new ?? 0}
           </div>
-          <div className="mt-2 text-[12px] text-gray-400 tabular-nums">
+          <div className="mt-2.5 text-[12px] text-[#86868b] tabular-nums">
             评论证据 {kpis?.evidences ?? 0} · 未导出 {kpis?.unexported_count ?? 0}
           </div>
         </button>
@@ -650,10 +752,10 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
       {/* Main Lead Workspace Card */}
       <div className="bg-white rounded-[10px] border border-gray-200 overflow-hidden">
         {/* Quick View Tab Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-b border-gray-100">
-          <div className="flex flex-wrap items-center gap-0.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-black/[0.05]">
+          <div className="liquid-pill-rail">
             {[
-              { key: 'all', label: '全部线索', count: null },
+              { key: 'all', label: '全部', count: null },
               ...(!blindMode
                 ? [
                     { key: 'school_direct', label: '本校直询', count: kpis?.school_direct_count ?? 0 },
@@ -663,7 +765,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                 : []),
               { key: 'unexported', label: '未导出', count: kpis?.unexported_count ?? 0 },
               ...(!blindMode ? [{ key: 'target_year', label: `${targetYear}届`, count: null }] : []),
-              { key: 'contact', label: '留有联系', count: kpis?.has_contact ?? 0 },
+              { key: 'contact', label: '有联系', count: kpis?.has_contact ?? 0 },
               { key: 'due_follow', label: '待回访', count: kpis?.due_follow ?? 0 },
               { key: 'trash', label: '回收站', count: kpis?.trash_count ?? 0 },
             ].map((tab) => {
@@ -673,43 +775,57 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                   key={tab.key}
                   type="button"
                   onClick={() => applyQuick(tab.key)}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[12.5px] border-0 transition cursor-pointer ${
-                    active
-                      ? 'bg-gray-100 text-gray-900 font-semibold'
-                      : 'bg-transparent text-gray-500 font-normal hover:bg-gray-50 hover:text-gray-900'
+                  className={`liquid-pill inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[12px] whitespace-nowrap cursor-pointer ${
+                    active ? 'active' : ''
                   }`}
                 >
                   <span>{tab.label}</span>
                   {tab.count !== null && tab.count > 0 && (
-                    <span className="text-[11px] text-gray-400 tabular-nums">{tab.count}</span>
+                    <span className={`text-[10.5px] tabular-nums ${active ? 'text-[#007aff]' : 'text-[#86868b]'}`}>{tab.count}</span>
                   )}
                 </button>
               );
             })}
           </div>
 
-          <div className="flex items-center gap-2.5 text-[12px]">
-            <label className="inline-flex items-center gap-1.5 text-slate-600 cursor-pointer">
+          <div className="flex flex-wrap items-center gap-2 text-[12px] shrink-0">
+            <label className="inline-flex items-center gap-1 text-slate-600 cursor-pointer whitespace-nowrap">
               <Switch size="small" checked={blindMode} onChange={onToggleBlindMode} id="toggleBlindMode" />
               <span>盲标</span>
             </label>
             {!blindMode && (
-              <label className="inline-flex items-center gap-1.5 text-slate-600 cursor-pointer" title="过滤人机水评与机构号">
+              <label className="inline-flex items-center gap-1 text-slate-600 cursor-pointer whitespace-nowrap" title="过滤人机水评与机构号">
                 <Switch size="small" checked={cleanMode} onChange={onToggleCleanMode} />
                 <span>
-                  去人机/机构
+                  去水评
                   {(kpis?.filtered_junk_count || 0) > 0 && (
                     <span className="ml-0.5 text-[11px] text-slate-400 tabular-nums">({kpis?.filtered_junk_count})</span>
                   )}
                 </span>
               </label>
             )}
+            <label
+              className="inline-flex items-center gap-1 text-slate-600 cursor-pointer whitespace-nowrap"
+              title="列表与导出时自动排除已标记或检测为关私信/私密号的线索"
+            >
+              <Switch
+                size="small"
+                checked={filters.hide_dm_restricted === '1'}
+                onChange={(checked) => onChangeFilters({ hide_dm_restricted: checked ? '1' : '' })}
+              />
+              <span>
+                排除关私信
+                {(kpis?.dm_restricted_count || 0) > 0 && (
+                  <span className="ml-0.5 text-[11px] text-slate-400 tabular-nums">({kpis?.dm_restricted_count})</span>
+                )}
+              </span>
+            </label>
             <Select
               size="small"
               value={blindMode ? 'last_collected' : filters.sort}
               disabled={blindMode}
               onChange={(v) => onChangeFilters({ sort: v })}
-              style={{ width: 104 }}
+              style={{ width: 98 }}
               options={[
                 { value: 'score', label: '按意向分' },
                 { value: 'last_seen', label: '最近活跃' },
@@ -723,10 +839,10 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
 
         {/* Active Filter Chips */}
         {activeChips.length > 0 && (
-          <div className="px-4 py-2 bg-[#f4f8fd] border-b border-[#e4edf8] flex flex-wrap items-center gap-1.5">
-            <span className="text-[12px] text-slate-500 mr-1">当前筛选：</span>
+          <div className="px-4 py-2 bg-white/35 border-b border-black/[0.06] flex flex-wrap items-center gap-1.5">
+            <span className="text-[12px] text-[#4b5565] mr-1">当前筛选：</span>
             {activeChips.map((chip) => (
-              <Tag key={chip.key} closable onClose={chip.clear} color="blue" className="!m-0">
+              <Tag key={chip.key} closable onClose={chip.clear} color="blue" className="!m-0 !rounded-full">
                 {chip.label}
               </Tag>
             ))}
@@ -737,11 +853,11 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
         <div className="px-4 py-2.5 flex flex-wrap items-center gap-1.5 border-b border-[#eef2f7]">
           <Input
             allowClear
-            prefix={<Search className="w-3.5 h-3.5 text-slate-400" />}
-            placeholder="搜索昵称、抖音号、评论…"
+            prefix={<Search className="w-3.5 h-3.5 text-[#5b667a]" />}
+            placeholder="搜索昵称、评论…"
             value={filters.q}
             onChange={(e) => onChangeFilters({ q: e.target.value })}
-            style={{ width: 175 }}
+            style={{ width: 146 }}
           />
           {!blindMode && (
             <>
@@ -750,7 +866,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                 placeholder="意向等级"
                 value={filters.grade || undefined}
                 onChange={(v) => onChangeFilters({ grade: v || '' })}
-                style={{ width: 96 }}
+                style={{ width: 98 }}
                 popupMatchSelectWidth={false}
                 options={[
                   { value: 'S', label: 'S · 极高意向' },
@@ -766,7 +882,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                 placeholder="本校匹配"
                 value={filters.school_fit || undefined}
                 onChange={(v) => onChangeFilters({ school_fit: v || '' })}
-                style={{ width: 100 }}
+                style={{ width: 98 }}
                 popupMatchSelectWidth={false}
                 options={[
                   { value: 'recommended', label: '本校推荐（合并）' },
@@ -781,10 +897,22 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
           )}
           <Select
             allowClear
+            placeholder="平台"
+            value={filters.platform || undefined}
+            onChange={(v) => onChangeFilters({ platform: v || '' })}
+            style={{ width: 72 }}
+            popupMatchSelectWidth={false}
+            options={[
+              { value: 'douyin', label: '抖音' },
+              { value: 'xiaohongshu', label: '小红书' },
+            ]}
+          />
+          <Select
+            allowClear
             placeholder="状态"
             value={filters.status || undefined}
             onChange={(v) => onChangeFilters({ status: v || '' })}
-            style={{ width: 82 }}
+            style={{ width: 72 }}
             popupMatchSelectWidth={false}
             options={Object.entries(STATUS_META).map(([k, v]) => ({ value: k, label: v.label }))}
           />
@@ -793,7 +921,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
             placeholder="采集批次"
             value={filters.task_id || undefined}
             onChange={(v) => onChangeFilters({ task_id: v || '', task_scope: 'new' })}
-            style={{ width: 106 }}
+            style={{ width: 100 }}
             popupMatchSelectWidth={false}
             options={taskBatchOptions}
           />
@@ -813,7 +941,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
             placeholder="导出"
             value={filters.export_status || undefined}
             onChange={(v) => onChangeFilters({ export_status: v || '' })}
-            style={{ width: 82 }}
+            style={{ width: 72 }}
             popupMatchSelectWidth={false}
             options={[
               { value: 'unexported', label: '未导出' },
@@ -957,6 +1085,19 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
             <Select
               allowClear
               size="small"
+              placeholder="私信状态"
+              value={filters.dm_status || undefined}
+              onChange={(v) => onChangeFilters({ dm_status: v || '' })}
+              style={{ width: 118 }}
+              options={[
+                { value: 'open', label: '可私信' },
+                { value: 'restricted', label: '关私信/受限' },
+                { value: 'unknown', label: '未检测' },
+              ]}
+            />
+            <Select
+              allowClear
+              size="small"
               placeholder="评论活跃时间"
               value={filters.active_days || undefined}
               onChange={(v) => onChangeFilters({ active_days: v || '' })}
@@ -1031,7 +1172,13 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                   >
                     补全所选抖音号
                   </Button>
-                  <Button size="small" onClick={() => handleBulkAction('set_exported', false)}>
+                  <Button size="small" onClick={() => handleBulkAction('dm_status', 'restricted')}>
+                    标为关私信
+                  </Button>
+                  <Button size="small" onClick={() => handleBulkAction('dm_status', 'open')}>
+                    标为可私信
+                  </Button>
+                  <Button size="small" onClick={() => handleBulkAction('reset_exported')}>
                     重置未导出
                   </Button>
                   <Popconfirm title={`将所选 ${selectedRowKeys.length} 条移入回收站？`} onConfirm={() => handleBulkAction('delete')}>
@@ -1065,6 +1212,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
           columns={columns}
           dataSource={leads}
           size="middle"
+          scroll={{ x: 1080 }}
           rowSelection={{
             selectedRowKeys,
             onChange: (keys) => setSelectedRowKeys(keys as number[]),
@@ -1082,8 +1230,8 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
           locale={{
             emptyText: (
               <div className="py-10 text-center space-y-3">
-                <div className="text-[15px] font-semibold text-gray-900">还没有符合条件的线索</div>
-                <div className="text-[13px] text-gray-500">调整筛选条件，或前往「采集任务」发起一次新的抖音采集。</div>
+                <div className="text-[15px] font-semibold text-[#1d1d1f]">还没有符合条件的线索</div>
+                <div className="text-[13px] text-[#6e6e73]">调整筛选条件，或前往「采集任务」发起一次新的抖音或小红书采集。</div>
                 <Space>
                   <Button onClick={() => onReplaceFilters(defaultFilters(cleanMode))}>清空筛选</Button>
                   <Button type="primary" onClick={() => onNavigateView('tasks')}>新建采集</Button>
@@ -1101,6 +1249,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
         leadId={drawerLeadId}
         leadIds={leads.map((l) => l.id)}
         blindMode={blindMode}
+        xhsEdition={xhsEdition}
         onClose={() => setDrawerOpen(false)}
         onSelectLead={(id) => setDrawerLeadId(id)}
         onLeadMutated={(opts) => onReloadAll(opts)}

@@ -6,6 +6,7 @@ import {
   Input,
   message,
   Popconfirm,
+  Segmented,
   Select,
   Spin,
   Tabs,
@@ -33,6 +34,7 @@ import {
   ANNOTATION_LABELS,
   SCHOOL_FIT_META,
   STATUS_META,
+  adaptXhsUrl,
   addDaysStr,
   api,
   copyText,
@@ -51,6 +53,7 @@ interface LeadDossierDrawerProps {
   leadId: number | null;
   leadIds: number[];
   blindMode: boolean;
+  xhsEdition?: string;
   onClose: () => void;
   onSelectLead: (id: number) => void;
   onLeadMutated: (opts?: { refreshList?: boolean; refreshOverview?: boolean; refreshEval?: boolean; refreshSample?: boolean }) => void;
@@ -61,6 +64,7 @@ export const LeadDossierDrawer: React.FC<LeadDossierDrawerProps> = ({
   leadId,
   leadIds,
   blindMode,
+  xhsEdition = 'cn',
   onClose,
   onSelectLead,
   onLeadMutated,
@@ -299,12 +303,29 @@ export const LeadDossierDrawer: React.FC<LeadDossierDrawerProps> = ({
     }
   };
 
+  const handleDmStatusChange = async (val: 'unknown' | 'open' | 'restricted') => {
+    if (!lead) return;
+    try {
+      const qs = blindMode ? '?blind=1' : '';
+      const res = await api<{ lead: LeadItem }>(`/api/leads/${lead.id}${qs}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ dm_status: val }),
+      });
+      setLead(res.lead);
+      const labelMap = { unknown: '未检测', open: '可私信', restricted: '关私信/需互关' };
+      message.success(`私信可达状态已更新为「${labelMap[val]}」`);
+      onLeadMutated({ refreshList: true, refreshOverview: true });
+    } catch (err: any) {
+      message.error(err?.message || '更新私信状态失败');
+    }
+  };
+
   const handleResetExport = async () => {
     if (!lead) return;
     try {
       await api('/api/leads/bulk', {
         method: 'POST',
-        body: JSON.stringify({ ids: [lead.id], action: 'set_exported', value: false }),
+        body: JSON.stringify({ ids: [lead.id], action: 'reset_exported' }),
       });
       message.success('已重置为未导出');
       fetchLead(lead.id);
@@ -422,7 +443,7 @@ export const LeadDossierDrawer: React.FC<LeadDossierDrawerProps> = ({
       onClose={onClose}
       width={680}
       destroyOnClose={false}
-      className="dossier-drawer"
+      rootClassName="dossier-drawer"
       styles={{ body: { padding: 0 } }}
     >
       <Spin spinning={loading && !lead}>
@@ -434,6 +455,11 @@ export const LeadDossierDrawer: React.FC<LeadDossierDrawerProps> = ({
                 <h2 className="m-0 text-[17px] font-semibold text-gray-900 truncate max-w-[340px]">
                   {lead?.nickname || '加载线索档案…'}
                 </h2>
+                {lead && (
+                  <Tag color={lead.platform === 'xiaohongshu' ? 'red' : 'default'} className="!m-0">
+                    {lead.platform === 'xiaohongshu' ? '小红书' : '抖音'}
+                  </Tag>
+                )}
                 {!blindMode && lead?.grade && (
                   <span className={`grade-badge grade-${lead.grade}`}>
                     {lead.grade} 类 · {lead.score ?? 0} 分
@@ -449,7 +475,11 @@ export const LeadDossierDrawer: React.FC<LeadDossierDrawerProps> = ({
 
               {lead && (
                 <div className="mt-2 flex flex-wrap items-center gap-2.5 text-[12.5px] text-gray-500">
-                  {lead.douyin_id ? (
+                  {lead.platform === 'xiaohongshu' ? (
+                    <span className="text-gray-500">
+                      {lead.platform_user_id ? `小红书ID：${lead.platform_user_id}` : '小红书评论用户'}
+                    </span>
+                  ) : lead.douyin_id ? (
                     <button
                       type="button"
                       onClick={async () => {
@@ -465,16 +495,16 @@ export const LeadDossierDrawer: React.FC<LeadDossierDrawerProps> = ({
                   )}
                   {lead.profile_url && (
                     <a
-                      href={lead.profile_url}
+                      href={lead.platform === 'xiaohongshu' ? adaptXhsUrl(lead.profile_url, xhsEdition) : lead.profile_url}
                       target="_blank"
                       rel="noreferrer"
                       className="inline-flex items-center gap-1 text-blue-700 hover:underline no-underline text-[12px]"
                     >
-                      <span>抖音主页</span>
+                      <span>{lead.platform === 'xiaohongshu' ? '小红书主页' : '抖音主页'}</span>
                       <ExternalLink className="w-3 h-3" />
                     </a>
                   )}
-                  <span>属地：{lead.ip_location || lead.region || '未知'}</span>
+                  <span>属地：{lead.ip_location || lead.region || (lead.mentioned_region ? `文本:${lead.mentioned_region}` : '未知')}</span>
                   <span className="tabular-nums">活跃：{fmtRelative(lead.last_active_at || lead.last_seen)}</span>
                 </div>
               )}
@@ -538,7 +568,37 @@ export const LeadDossierDrawer: React.FC<LeadDossierDrawerProps> = ({
                   ),
                   children: (
                     <div className="space-y-4 pb-6">
-                      {/* Douyin ID Identity Card */}
+                      {/* Platform Identity Card */}
+                      {lead.platform === 'xiaohongshu' ? (
+                        <div className="bg-white rounded-xl border border-slate-200/80 p-3.5">
+                          <div className="flex items-center justify-between gap-2 mb-2">
+                            <span className="text-[13px] font-semibold text-navy-900">小红书账号与导出状态</span>
+                            {lead.profile_url && (
+                              <a
+                                href={adaptXhsUrl(lead.profile_url, xhsEdition)}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 text-[12px] text-[#007aff] hover:underline no-underline"
+                              >
+                                <span>打开小红书主页</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-slate-600">
+                            <span>
+                              用户 ID：<strong className="font-mono text-navy-900">{lead.platform_user_id || '未获取'}</strong>
+                            </span>
+                            {lead.export_count ? (
+                              <span className="text-emerald-700">
+                                已导出 {lead.export_count} 次（{lead.last_export_batch || fmtDateTime(lead.exported_at)}）
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">尚未导出</span>
+                            )}
+                          </div>
+                        </div>
+                      ) : (
                       <div className="bg-white rounded-xl border border-slate-200/80 p-3.5">
                         <div className="flex items-center justify-between gap-2 mb-2">
                           <span className="text-[13px] font-semibold text-navy-900">公开抖音号与身份</span>
@@ -593,6 +653,33 @@ export const LeadDossierDrawer: React.FC<LeadDossierDrawerProps> = ({
                             </Button>
                           </div>
                         )}
+                      </div>
+                      )}
+
+                      {/* DM Reachability Card */}
+                      <div className="bg-white rounded-xl border border-slate-200/80 p-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="text-[13px] font-semibold text-navy-900">私信可达状态</div>
+                            <div className="text-[11.5px] text-slate-500 mt-0.5">
+                              {lead.dm_status_note
+                                ? `${lead.dm_status_source === 'profile_check' ? '主页检测' : '人工标记'}：${lead.dm_status_note}`
+                                : lead.platform === 'douyin'
+                                  ? '补全抖音号时会自动顺路检测私密号与主页私信入口，也可手动标记'
+                                  : '小红书网页端不暴露私信开关，联系后可一键标记避免同事重复跟进'}
+                            </div>
+                          </div>
+                          <Segmented
+                            size="small"
+                            value={lead.dm_status || 'unknown'}
+                            onChange={(v) => handleDmStatusChange(v as 'unknown' | 'open' | 'restricted')}
+                            options={[
+                              { label: '未检测', value: 'unknown' },
+                              { label: '可私信', value: 'open' },
+                              { label: '关私信/受限', value: 'restricted' },
+                            ]}
+                          />
+                        </div>
                       </div>
 
                       {/* Score breakdown & School fit reasons (hidden in blind mode) */}
@@ -833,12 +920,12 @@ export const LeadDossierDrawer: React.FC<LeadDossierDrawerProps> = ({
                                 <span className="truncate">{ev.video_title || ev.video_url}</span>
                                 {ev.video_url && (
                                   <a
-                                    href={ev.video_url}
+                                    href={lead.platform === 'xiaohongshu' ? adaptXhsUrl(ev.video_url, xhsEdition) : ev.video_url}
                                     target="_blank"
                                     rel="noreferrer"
                                     className="inline-flex items-center gap-1 text-navy-600 shrink-0 hover:underline"
                                   >
-                                    原视频 <ExternalLink className="w-3 h-3" />
+                                    {lead.platform === 'xiaohongshu' ? '原笔记' : '原视频'} <ExternalLink className="w-3 h-3" />
                                   </a>
                                 )}
                               </div>

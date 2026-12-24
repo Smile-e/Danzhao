@@ -7,11 +7,18 @@ interface SchoolCrestProps {
 }
 
 export const SchoolCrest: React.FC<SchoolCrestProps> = ({ logoUrl, size = 34, className = '' }) => {
+  const radius = Math.max(8, Math.round(size * 0.26));
   if (logoUrl && logoUrl.startsWith('data:image/')) {
     return (
       <div
-        className={`flex items-center justify-center rounded-lg overflow-hidden bg-white border border-gray-200 shrink-0 ${className}`}
-        style={{ width: size, height: size }}
+        className={`flex items-center justify-center overflow-hidden bg-white shrink-0 ${className}`}
+        style={{
+          width: size,
+          height: size,
+          borderRadius: radius,
+          border: '1px solid rgba(0, 0, 0, 0.08)',
+          boxShadow: '0 1px 3px rgba(0, 0, 0, 0.06)',
+        }}
       >
         <img src={logoUrl} alt="学校校徽" className="w-full h-full object-contain p-0.5" />
       </div>
@@ -19,13 +26,19 @@ export const SchoolCrest: React.FC<SchoolCrestProps> = ({ logoUrl, size = 34, cl
   }
   return (
     <div
-      className={`flex items-center justify-center rounded-lg shrink-0 bg-[#111827] text-white ${className}`}
-      style={{ width: size, height: size }}
+      className={`flex items-center justify-center shrink-0 text-white ${className}`}
+      style={{
+        width: size,
+        height: size,
+        borderRadius: radius,
+        background: 'linear-gradient(180deg, #2c2c2e 0%, #1d1d1f 100%)',
+        boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 2px 6px rgba(0, 0, 0, 0.14)',
+      }}
       aria-hidden="true"
     >
       <svg
-        width={Math.round(size * 0.62)}
-        height={Math.round(size * 0.62)}
+        width={Math.round(size * 0.58)}
+        height={Math.round(size * 0.58)}
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"

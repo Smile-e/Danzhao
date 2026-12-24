@@ -244,7 +244,9 @@ class DouyinCollector:
         else:
             self.retry_keywords = list(self.keywords)
         self.target_province = str(settings.get("province") or "湖南")
-        self.only_target_province = bool(settings.get("only_target_province", True))
+        self.only_target_province = bool(
+            self.config.get("only_target_province", settings.get("only_target_province", True))
+        )
         self._target_cities = [city for city, prov in CITY_TO_PROVINCE.items() if prov == self.target_province]
         self._other_provinces = [prov for prov in PROVINCES if prov != self.target_province]
         self._school_profile = parse_school_profile(settings)
@@ -255,6 +257,7 @@ class DouyinCollector:
         self.delay_min = float(settings.get("delay_min", 1.8))
         self.delay_max = max(self.delay_min, float(settings.get("delay_max", 4.2)))
         self.captcha_wait_seconds = int(self.config.get("captcha_wait_seconds", 360))
+        self.login_wait_seconds = max(0, int(self.config.get("login_wait_seconds", 120)))
         self.run_started = time.time()
         self._current_keyword = ""
         self._login_expired_reason = ""
@@ -685,9 +688,7 @@ class DouyinCollector:
             pass
         return False
 
-    def _is_login_expired(self, page) -> bool:
-        if self._login_expired_reason:
-            return True
+    def _page_has_login_wall(self, page) -> bool:
         try:
             url = str(page.url or "")
             if "/login" in url or "passport.douyin.com" in url:
@@ -704,6 +705,81 @@ class DouyinCollector:
         except Exception:
             pass
         return False
+
+    def _is_login_expired(self, page) -> bool:
+        if self._login_expired_reason:
+            return True
+        return self._page_has_login_wall(page)
+
+    def _guard_login_prompt(self, page, where: str, reload_url: str = "") -> bool:
+        """中途遇到抖音登录弹窗时，若允许交互等待，则暂停等待人工扫码恢复后再继续采集。
+        返回 True 表示人工已恢复登录，False 表示当前未触发登录墙；超时或不可等待则抛出 LoginExpiredError。
+        """
+        if not self._is_login_expired(page):
+            return False
+        reason = self._login_expired_reason or "抖音登录态已失效，请重新登录后重试"
+        if (
+            not self.wait_captcha
+            or self.login_wait_seconds <= 0
+            or page is None
+            or not callable(getattr(page, "wait_for_timeout", None))
+        ):
+            raise LoginExpiredError(reason)
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+        log(
+            f"{where}弹出抖音登录/验证提示（{reason}），请在弹出的 Chrome 窗口完成扫码或验证登录；"
+            f"任务将暂停并等待最多 {self.login_wait_seconds} 秒，登录完成后自动继续。"
+        )
+        self._set_task_status("waiting_verification", message=f"等待人工在 Chrome 中恢复抖音登录（{where}）")
+        api_triggered = not self._page_has_login_wall(page)
+        deadline = time.time() + self.login_wait_seconds
+        last_notice = 0.0
+        while time.time() < deadline:
+            _check_stop()
+            try:
+                if page.is_closed():
+                    raise LoginExpiredError("登录窗口被关闭，任务已停止。请重新登录后重试。")
+            except LoginExpiredError:
+                raise
+            except Exception:
+                pass
+            try:
+                page.wait_for_timeout(2000)
+            except Exception:
+                time.sleep(2.0)
+            try:
+                if page.is_closed():
+                    raise LoginExpiredError("登录窗口被关闭，任务已停止。请重新登录后重试。")
+            except LoginExpiredError:
+                raise
+            except Exception:
+                pass
+            # 若原先仅是接口返回未登录，等待用户操作后每隔 ~8 秒尝试检测是否仍有登录弹窗
+            if api_triggered and time.time() - last_notice < 6:
+                continue
+            if not self._page_has_login_wall(page):
+                time.sleep(1.0)
+                if not self._page_has_login_wall(page):
+                    self._login_expired_reason = ""
+                    if reload_url:
+                        try:
+                            page.goto(reload_url, wait_until="domcontentloaded", timeout=45000)
+                            self._wait_network(page, random.uniform(2.5, 4.0))
+                        except Exception:
+                            pass
+                    if not self._is_login_expired(page):
+                        log("抖音登录已恢复，继续采集。")
+                        self._set_task_status("running", message="抖音登录已恢复，继续采集")
+                        return True
+                    api_triggered = not self._page_has_login_wall(page)
+            if time.time() - last_notice > 25:
+                left = max(0, int(deadline - time.time()))
+                log(f"仍在等待恢复抖音登录，剩余 {left} 秒…")
+                last_notice = time.time()
+        raise LoginExpiredError(f"{reason}（等待 {self.login_wait_seconds} 秒后仍未恢复登录）")
 
     def _set_task_status(self, status: str, **stats: Any) -> None:
         merged = {**self.total_stats, **stats}
@@ -864,6 +940,8 @@ class DouyinCollector:
             log(f"搜索页加载异常（尝试继续）：{exc}")
         self._wait_network(page, random.uniform(3.2, 5.0))
         self._guard_captcha(page, "搜索页")
+        if self._guard_login_prompt(page, "搜索页", reload_url=url):
+            self._guard_captcha(page, "搜索页")
         empty_state = self._search_page_empty_state(page)
         if empty_state == "empty" and self._search_api_hits == 0:
             log(f"关键词「{keyword}」抖音无相关搜索结果，已忽略页面推荐视频。")
@@ -902,6 +980,13 @@ class DouyinCollector:
         all_candidates = list(self.search_videos.keys())
         self.total_stats["search_hits"] = int(self.total_stats.get("search_hits", 0)) + len(all_candidates)
         video_ids = self.filter_candidate_videos(all_candidates)
+        if not all_candidates:
+            if self._is_login_expired(page):
+                if self._guard_login_prompt(page, "搜索页", reload_url=url):
+                    if self._search_api_hits == 0:
+                        self._extract_search_dom(page)
+                    all_candidates = list(self.search_videos.keys())
+                    video_ids = self.filter_candidate_videos(all_candidates)
         if not all_candidates:
             if self._is_login_expired(page):
                 raise LoginExpiredError(self._login_expired_reason or "抖音登录态已失效，请重新登录后重试")
@@ -1202,8 +1287,7 @@ class DouyinCollector:
         page.goto(url, wait_until="domcontentloaded", timeout=35000)
         self._wait_network(page, random.uniform(1.4, 2.2))
         self._guard_captcha(page, "定向视频页")
-        if self._is_login_expired(page):
-            raise LoginExpiredError(self._login_expired_reason or "抖音登录态已失效，请重新登录后重试")
+        self._guard_login_prompt(page, "定向视频页", reload_url=url)
         return service.extract_douyin_video_id_from_url(str(page.url or ""))
 
     def _is_comment_too_old(self, comment_published_at: Any) -> bool:
@@ -1253,6 +1337,8 @@ class DouyinCollector:
                 log(f"视频页加载异常（尝试继续）：{exc}")
             self._wait_network(page, random.uniform(3.0, 4.6))
             self._guard_captcha(page, "视频页")
+            if self._guard_login_prompt(page, "视频页", reload_url=target_url):
+                self._guard_captcha(page, "视频页")
             title = self._page_text(page, VIDEO_DESC_SELECTORS, limit=300)
             if title:
                 self.video_meta[video_id] = {**self.video_meta.get(video_id, {}), "title": title}
@@ -2367,6 +2453,50 @@ def _open_persistent_profile_context(playwright):
     return context
 
 
+def _detect_profile_dm_hint(page, decision: Dict[str, Any]) -> Tuple[str, str]:
+    """在已打开并校验通过的抖音主页上顺路检测私信入口状态（零额外请求、不触发发消息）。"""
+    result_code = str(decision.get("result_code") or "")
+    if result_code == "private":
+        return "restricted", "私密账号，需互关后私信"
+    if result_code in ("deleted", "banned", "unavailable"):
+        return "restricted", "账号不可用/已注销/已封禁"
+    if decision.get("action") != "resolved" and result_code != "not_public":
+        return "", ""
+    try:
+        probe = page.evaluate(
+            r"""() => {
+                const root = document.querySelector('[data-e2e="user-info"]') || document.querySelector('main') || document.body;
+                if (!root) return {hasDm: false, hasFollow: false};
+                const btns = Array.from(root.querySelectorAll('button, a[role="button"]'));
+                let hasDm = false;
+                let hasFollow = false;
+                for (const b of btns) {
+                    const st = getComputedStyle(b);
+                    if (st.display === 'none' || st.visibility === 'hidden') continue;
+                    const r = b.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) continue;
+                    const t = (b.innerText || b.textContent || '').replace(/\s+/g, '');
+                    if (t === '私信' || t === '发私信') {
+                        if (!b.disabled && b.getAttribute('aria-disabled') !== 'true') {
+                            hasDm = true;
+                        }
+                    } else if (t === '关注' || t === '已关注' || t === '回关' || t === '互相关注') {
+                        hasFollow = true;
+                    }
+                }
+                return {hasDm, hasFollow};
+            }"""
+        )
+        if isinstance(probe, dict):
+            if probe.get("hasDm"):
+                return "open", "主页显示私信入口"
+            if probe.get("hasFollow"):
+                return "restricted", "主页无私信入口"
+    except Exception:
+        pass
+    return "", ""
+
+
 def resolve_profile_with_context(
     context,
     target: Dict[str, Any],
@@ -2520,6 +2650,9 @@ def resolve_profile_with_context(
             profile_region_count=region_count,
             profile_region_source=region_source,
         )
+        dm_status, dm_status_note = _detect_profile_dm_hint(page, decision)
+        if dm_status:
+            decision = {**decision, "dm_status": dm_status, "dm_status_note": dm_status_note}
         return {"decision": decision, "actual_url": actual_url, "aborted": ""}
     finally:
         try:
@@ -2548,6 +2681,8 @@ def _apply_profile_decision(
                 actual_profile_url=actual_url,
                 dom_only=bool(decision.get("dom_only")),
                 result_code="ok",
+                dm_status=str(decision.get("dm_status") or ""),
+                dm_status_note=str(decision.get("dm_status_note") or ""),
             )
         return res
     with db.session() as conn:
@@ -2556,6 +2691,8 @@ def _apply_profile_decision(
             error=decision.get("error") or "未获取到公开抖音号",
             expected_version=expected_version,
             result_code=str(decision.get("result_code") or "failed"),
+            dm_status=str(decision.get("dm_status") or ""),
+            dm_status_note=str(decision.get("dm_status_note") or ""),
         )
 
 
@@ -2794,6 +2931,8 @@ def run_identity_batch(
                     actual_profile_url=str(resolved.get("actual_url") or ""),
                     dom_only=bool(decision.get("dom_only")),
                     result_code=str(decision.get("result_code") or "failed"),
+                    dm_status=str(decision.get("dm_status") or ""),
+                    dm_status_note=str(decision.get("dm_status_note") or ""),
                 )
             if res.get("item_status") == "stale":
                 return 0

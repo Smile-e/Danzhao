@@ -8,6 +8,7 @@ data/*.db-*
 data/logs/
 data/exports/
 data/chrome-profile/
+data/xhs-chrome-profile/
 data/server.log
 data/server.pid
 handoff/

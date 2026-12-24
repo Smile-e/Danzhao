@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import {
   Alert,
   Button,
-  InputNumber,
   Modal,
   Progress,
   Radio,
@@ -175,8 +174,6 @@ export const BatchIdentityModal: React.FC<BatchIdentityModalProps> = ({
   onJobChanged,
 }) => {
   const [scope, setScope] = useState<'filtered' | 'selected' | 'grade_a' | 'all_real'>(initialScope || 'filtered');
-  const [limit, setLimit] = useState(30);
-  const [retryFailed, setRetryFailed] = useState(false);
   const [preview, setPreview] = useState<any>(null);
   const [job, setJob] = useState<any>(null);
   const [loading, setLoading] = useState(false);
@@ -208,22 +205,26 @@ export const BatchIdentityModal: React.FC<BatchIdentityModalProps> = ({
     return () => window.clearInterval(timer);
   }, [open, job?.status]);
 
-  const buildPayload = () => {
+  const buildPayload = (signature?: string) => {
+    const scopeTypeMap: Record<typeof scope, string> = {
+      filtered: 'filters',
+      selected: 'ids',
+      grade_a: 'grade',
+      all_real: 'all',
+    };
     const payload: Record<string, any> = {
-      scope,
-      limit,
-      retry_failed: retryFailed,
+      scope_type: scopeTypeMap[scope],
       blind: blindMode,
     };
+    if (signature) {
+      payload.preview_signature = signature;
+    }
     if (scope === 'selected') {
       payload.ids = selectedIds;
     } else if (scope === 'filtered') {
       payload.filters = { ...filters };
     } else if (scope === 'grade_a') {
-      payload.scope = 'grade';
       payload.grade = 'S,A';
-    } else if (scope === 'all_real') {
-      payload.scope = 'all';
     }
     return payload;
   };
@@ -236,8 +237,10 @@ export const BatchIdentityModal: React.FC<BatchIdentityModalProps> = ({
         body: JSON.stringify(buildPayload()),
       });
       setPreview(res);
+      return res;
     } catch (err: any) {
       message.error(err?.message || '预览失败');
+      return null;
     } finally {
       setActing(false);
     }
@@ -246,11 +249,25 @@ export const BatchIdentityModal: React.FC<BatchIdentityModalProps> = ({
   const handleStart = async () => {
     setActing(true);
     try {
+      let sig = preview?.preview_signature;
+      if (!sig) {
+        const pv = await api<any>('/api/identity/batch/preview', {
+          method: 'POST',
+          body: JSON.stringify(buildPayload()),
+        });
+        setPreview(pv);
+        if (!pv?.eligible) {
+          message.warning('当前范围内没有可补全的抖音线索（已获取、人工录入、小红书或私密/注销账号会自动跳过）');
+          return;
+        }
+        sig = pv.preview_signature;
+      }
       const res = await api<{ job: any }>('/api/identity/batch', {
         method: 'POST',
-        body: JSON.stringify(buildPayload()),
+        body: JSON.stringify(buildPayload(sig)),
       });
       setJob(res.job);
+      setPreview(null);
       message.success(`批量补全任务 #${res.job?.id} 已启动`);
       onJobChanged();
     } catch (err: any) {
@@ -277,9 +294,13 @@ export const BatchIdentityModal: React.FC<BatchIdentityModalProps> = ({
 
   const isRunning = job && ['queued', 'running', 'pausing', 'stopping'].includes(job.status);
   const s = job?.summary || {};
-  const totalCount = Number(s.total || 0);
-  const doneCount = Number(s.done || 0);
-  const pct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
+  const totalCount = Number(s.eligible ?? s.total ?? 0);
+  const doneCount = Number(s.processed ?? 0);
+  const failedTotal = Number(s.failed_total ?? s.failed ?? 0);
+  const retryableCount = Number(s.retryable ?? failedTotal);
+  const pct = typeof s.progress_pct === 'number'
+    ? Math.round(s.progress_pct)
+    : (totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0);
 
   return (
     <Modal
@@ -322,20 +343,21 @@ export const BatchIdentityModal: React.FC<BatchIdentityModalProps> = ({
                       继续断点
                     </Button>
                   )}
-                  {!isRunning && Number(s.failed || 0) > 0 && (
+                  {!isRunning && retryableCount > 0 && (
                     <Button size="small" icon={<RotateCcw className="w-3 h-3" />} loading={acting} onClick={() => handleJobAction('retry')}>
-                      重试失败 ({s.failed})
+                      重试失败 ({retryableCount})
                     </Button>
                   )}
                 </div>
               </div>
               <Progress percent={pct} strokeColor="#1e4d8c" />
               <div className="flex flex-wrap gap-3 text-[12px] text-slate-600 tabular-nums">
-                <span>总计：{totalCount}</span>
+                <span>待补全：{totalCount}</span>
+                <span>已完成：{doneCount}</span>
                 <span className="text-emerald-700">成功：{s.succeeded || 0}</span>
                 <span>跳过：{s.skipped || 0}</span>
-                <span className="text-red-600">失败：{s.failed || 0}</span>
-                <span>待处理：{s.pending || 0}</span>
+                <span className="text-red-600">失败：{failedTotal}</span>
+                <span>队列中：{s.pending || 0}</span>
               </div>
               {job.message && <div className="text-[12px] text-slate-500">{job.message}</div>}
             </div>
@@ -343,32 +365,25 @@ export const BatchIdentityModal: React.FC<BatchIdentityModalProps> = ({
 
           {!isRunning && (
             <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
-              <div className="font-semibold text-[13.5px] text-navy-900">新建批量补全</div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="font-semibold text-[13.5px] text-navy-900">新建批量补全（仅针对抖音真实线索）</div>
+              <div className="grid grid-cols-1 gap-3">
                 <div>
-                  <div className="text-[12px] text-slate-500 mb-1">补全范围</div>
+                  <div className="text-[12px] text-slate-500 mb-1">补全范围（自动按 S → A → B → C 优先排序）</div>
                   <Select
                     className="w-full"
                     value={scope}
                     onChange={(v) => { setScope(v); setPreview(null); }}
                     options={[
-                      { value: 'filtered', label: '当前筛选条件下的线索' },
+                      { value: 'filtered', label: '当前筛选条件下的抖音线索' },
                       { value: 'selected', label: `当前已勾选的线索（${selectedIds.length} 条）`, disabled: selectedIds.length === 0 },
                       ...(!blindMode ? [{ value: 'grade_a', label: '优先补全 S + A 核心高意向' }] : []),
-                      { value: 'all_real', label: '全部未获取的本省真实线索' },
+                      { value: 'all_real', label: '全部未获取的本省真实抖音线索' },
                     ]}
                   />
                 </div>
-                <div>
-                  <div className="text-[12px] text-slate-500 mb-1">单批上限（1–200）</div>
-                  <InputNumber min={1} max={200} value={limit} onChange={(v) => setLimit(Number(v || 30))} className="w-full" />
-                </div>
               </div>
               <div className="flex items-center justify-between pt-1">
-                <label className="inline-flex items-center gap-2 text-[12.5px] text-slate-600 cursor-pointer">
-                  <input type="checkbox" checked={retryFailed} onChange={(e) => setRetryFailed(e.target.checked)} />
-                  <span>包含此前失败的线索重新查询</span>
-                </label>
+                <span className="text-[12px] text-slate-500">已获取、人工录入、小红书及已确认私密/注销账号会自动跳过</span>
                 <div className="flex items-center gap-2">
                   <Button loading={acting} onClick={handlePreview}>
                     预览待补全数量
@@ -379,9 +394,20 @@ export const BatchIdentityModal: React.FC<BatchIdentityModalProps> = ({
                 </div>
               </div>
               {preview && (
-                <div className="text-[12.5px] bg-blue-50/70 border border-blue-200/70 text-navy-800 rounded-lg px-3 py-2">
-                  预计待补全 <strong>{preview.candidate_count ?? preview.count ?? 0}</strong> 条线索
-                  {preview.skipped_count ? `（已跳过 ${preview.skipped_count} 条已有或无需查询线索）` : ''}
+                <div className="text-[12.5px] bg-blue-50/70 border border-blue-200/70 text-navy-800 rounded-lg px-3 py-2 space-y-1">
+                  <div>
+                    候选共 <strong>{preview.total_candidates ?? 0}</strong> 条 · 可补全{' '}
+                    <strong className="text-emerald-700">{preview.eligible ?? 0}</strong> 条
+                    {preview.skipped ? ` · 自动跳过 ${preview.skipped} 条` : ''}
+                  </div>
+                  {preview.skip_reasons && Object.keys(preview.skip_reasons).length > 0 && (
+                    <div className="text-[11.5px] text-slate-500">
+                      跳过明细：
+                      {Object.entries(preview.skip_reasons)
+                        .map(([k, v]) => `${k} ${v}`)
+                        .join(' · ')}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
