@@ -10,16 +10,19 @@ import {
   Select,
   Space,
   Switch,
+  Table,
   Tag,
   message,
 } from 'antd';
 import {
   Check,
   Copy,
+  Database,
   Download,
   ExternalLink,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Sparkles,
   Terminal,
   Trash2,
@@ -53,7 +56,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [includeUnknownCleanup, setIncludeUnknownCleanup] = useState(false);
   const [busyAction, setBusyAction] = useState('');
+  const [restorePreview, setRestorePreview] = useState<any>(null);
+  const [restoreFileBytes, setRestoreFileBytes] = useState<ArrayBuffer | null>(null);
+  const [restoreFileName, setRestoreFileName] = useState('');
+  const [restoreModalOpen, setRestoreModalOpen] = useState(false);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (overview?.settings && !dirty) {
@@ -135,14 +143,82 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleBackupExport = async (fmt: 'xlsx' | 'csv') => {
+  const handleSqliteFullBackup = async () => {
+    setBusyAction('sqlite_backup');
+    try {
+      const { filename } = await downloadExportFile('/api/system/backup', '单招线索雷达_全库备份.db');
+      message.success(`全库 SQLite 完整备份已下载：${filename}`);
+    } catch (err: any) {
+      message.error(err?.message || '全库备份失败');
+    } finally {
+      setBusyAction('');
+    }
+  };
+
+  const handleSelectRestoreFile = async (file?: File) => {
+    if (!file) return;
+    setBusyAction('sqlite_restore_preview');
+    try {
+      const buf = await file.arrayBuffer();
+      const resp = await fetch('/api/system/restore?preview=1', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: buf,
+      });
+      const data = await resp.json();
+      if (!resp.ok || data?.ok === false) {
+        throw new Error(data?.error || '备份文件校验失败');
+      }
+      setRestoreFileBytes(buf);
+      setRestoreFileName(file.name);
+      setRestorePreview(data);
+      setRestoreModalOpen(true);
+    } catch (err: any) {
+      message.error(err?.message || '读取备份文件失败');
+    } finally {
+      setBusyAction('');
+      if (restoreInputRef.current) restoreInputRef.current.value = '';
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!restoreFileBytes) return;
+    setBusyAction('sqlite_restore_apply');
+    try {
+      const resp = await fetch('/api/system/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: restoreFileBytes,
+      });
+      const data = await resp.json();
+      if (!resp.ok || data?.ok === false) {
+        throw new Error(data?.error || '恢复全库失败');
+      }
+      message.success(
+        `全库恢复完成（完整性 ${data.integrity}，当前库已自动留存回滚快照：${data.safety_backup_name}）`,
+        6,
+      );
+      setRestoreModalOpen(false);
+      setRestorePreview(null);
+      setRestoreFileBytes(null);
+      setDirty(false);
+      onSettingsSaved();
+      onReloadSystem();
+    } catch (err: any) {
+      message.error(err?.message || '恢复全库失败');
+    } finally {
+      setBusyAction('');
+    }
+  };
+
+  const handleScopeLeadsExport = async (fmt: 'xlsx' | 'csv') => {
     setBusyAction(`export_${fmt}`);
     try {
       const url = fmt === 'xlsx' ? '/api/leads/export.xlsx?mark_exported=0' : '/api/leads/export?mark_exported=0';
-      const { filename } = await downloadExportFile(url, `单招线索_全库备份.${fmt}`);
-      message.success(`全库备份已导出（不改变批次导出状态）：${filename}`);
+      const { filename } = await downloadExportFile(url, `单招线索_当前范围.${fmt}`);
+      message.success(`当前范围线索已导出（不改变批次导出状态）：${filename}`);
     } catch (err: any) {
-      message.error(err?.message || '备份导出失败');
+      message.error(err?.message || '导出失败');
     } finally {
       setBusyAction('');
     }
@@ -321,8 +397,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="space-y-2.5 pt-1">
           <div className="flex items-center justify-between p-3 rounded-lg bg-[#f8fafd] border border-slate-100">
             <div>
-              <div className="text-[13px] font-semibold text-navy-900">只保留 IP 属地为「{form.province || '湖南'}」的真实评论</div>
-              <div className="text-[12px] text-slate-500">采集与导入时外省或无属地真实评论自动跳过，历史外省线索仅隐藏不删除。</div>
+              <div className="text-[13px] font-semibold text-navy-900">只保留 IP 属地为「{form.province || '湖南'}」的真实评论（不做跨省）</div>
+              <div className="text-[12px] text-slate-500">开启后为全局强制限制（单次采集任务不可关闭）：外省或无属地真实评论不入库，列表、统计与导出也仅展示本省线索（历史外省线索隐藏不删除）。</div>
             </div>
             <Switch checked={Boolean(Number(form.only_target_province ?? 1))} onChange={(v) => setField('only_target_province', v ? 1 : 0)} />
           </div>
@@ -370,16 +446,52 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* Right Column: Data Management & Environment */}
       <div className="space-y-4">
         <div className="bg-white rounded-xl border border-[#e4eaf3] shadow-sm p-5 space-y-3">
-          <h3 className="m-0 text-[15px] font-bold text-navy-900">数据管理与全库备份</h3>
-          <p className="m-0 text-[12.5px] text-gray-500">
-            当前在库 {overview?.kpis?.total ?? 0} 条线索（回收站 {overview?.kpis?.trash_count ?? 0} 条）。全库备份导出不改动“未导出/已导出”状态。
+          <div className="flex items-center gap-2">
+            <Database className="w-4 h-4 text-[#0071e3]" />
+            <h3 className="m-0 text-[15px] font-bold text-navy-900">全库完整备份与恢复（SQLite .db）</h3>
+          </div>
+          <p className="m-0 text-[12px] text-gray-500 leading-relaxed">
+            使用 SQLite 在线备份导出完整数据库，包含<strong>线索、回收站、评论证据、跟进历史、人工标注、采集任务、关键词、评分版本与系统配置</strong>；恢复前会校验完整性并自动为当前库留存回滚快照。
           </p>
           <div className="space-y-2 pt-1">
-            <Button block type="primary" icon={<Download className="w-4 h-4" />} loading={busyAction === 'export_xlsx'} onClick={() => handleBackupExport('xlsx')}>
-              备份导出全部线索 Excel (.xlsx)
+            <Button
+              block
+              type="primary"
+              icon={<Download className="w-4 h-4" />}
+              loading={busyAction === 'sqlite_backup'}
+              onClick={handleSqliteFullBackup}
+            >
+              下载全库完整备份 (.db)
             </Button>
-            <Button block icon={<Download className="w-4 h-4" />} loading={busyAction === 'export_csv'} onClick={() => handleBackupExport('csv')}>
-              备份导出全部线索 CSV
+            <input
+              ref={restoreInputRef}
+              type="file"
+              accept=".db,.sqlite,.sqlite3,.bak"
+              className="hidden"
+              onChange={(e) => handleSelectRestoreFile(e.target.files?.[0])}
+            />
+            <Button
+              block
+              icon={<Upload className="w-4 h-4" />}
+              loading={busyAction === 'sqlite_restore_preview'}
+              onClick={() => restoreInputRef.current?.click()}
+            >
+              从 .db 备份恢复全库（先预览校验）
+            </Button>
+          </div>
+        </div>
+
+        <div className="bg-white rounded-xl border border-[#e4eaf3] shadow-sm p-5 space-y-3">
+          <h3 className="m-0 text-[15px] font-bold text-navy-900">数据维护与当前范围线索导出</h3>
+          <p className="m-0 text-[12px] text-gray-500">
+            当前在库 {overview?.kpis?.total ?? 0} 条线索（回收站 {overview?.kpis?.trash_count ?? 0} 条）。下方表格导出仅含当前属地范围在库线索（不含评论证据/跟进历史/任务/配置），不改动导出状态。
+          </p>
+          <div className="space-y-2 pt-1">
+            <Button block icon={<Download className="w-4 h-4" />} loading={busyAction === 'export_xlsx'} onClick={() => handleScopeLeadsExport('xlsx')}>
+              导出当前范围线索 Excel (.xlsx)
+            </Button>
+            <Button block icon={<Download className="w-4 h-4" />} loading={busyAction === 'export_csv'} onClick={() => handleScopeLeadsExport('csv')}>
+              导出当前范围线索 CSV
             </Button>
             <Button block icon={<Sparkles className="w-4 h-4" />} loading={busyAction === 'rescore'} onClick={handleRescoreAll}>
               重新计算全部评分与分类
@@ -405,6 +517,54 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
           </div>
         </div>
+
+        <Modal
+          open={restoreModalOpen}
+          onCancel={() => setRestoreModalOpen(false)}
+          title="确认从 SQLite 备份恢复全库"
+          width={560}
+          okText="确认覆盖恢复"
+          okButtonProps={{ danger: true, loading: busyAction === 'sqlite_restore_apply' }}
+          onOk={handleConfirmRestore}
+        >
+          {restorePreview && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-50/70 border border-emerald-200 px-3 py-2 text-[12.5px] text-emerald-900">
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                  备份文件：{restoreFileName}
+                </span>
+                <Tag color="success" className="!m-0">
+                  完整性校验：{restorePreview.integrity} · {(Number(restorePreview.size_bytes || 0) / 1024).toFixed(1)} KB
+                </Tag>
+              </div>
+              <p className="m-0 text-[12px] text-slate-600">
+                恢复前系统会自动把当前数据库另存一份 <code>.pre-restore-*.bak</code> 安全快照到数据目录。请核对以下各表记录数：
+              </p>
+              <Table
+                size="small"
+                pagination={false}
+                rowKey="table"
+                dataSource={restorePreview.tables || []}
+                columns={[
+                  { title: '数据表', dataIndex: 'label' },
+                  {
+                    title: '备份文件条数',
+                    dataIndex: 'backup_count',
+                    align: 'right',
+                    render: (v) => <strong className="tabular-nums text-[#0071e3]">{v}</strong>,
+                  },
+                  {
+                    title: '当前库条数',
+                    dataIndex: 'current_count',
+                    align: 'right',
+                    render: (v) => <span className="tabular-nums text-slate-500">{v}</span>,
+                  },
+                ]}
+              />
+            </div>
+          )}
+        </Modal>
 
         <div className="bg-white rounded-xl border border-[#e4eaf3] shadow-sm p-5 space-y-3">
           <h3 className="m-0 text-[15px] font-bold text-navy-900">本机采集环境</h3>

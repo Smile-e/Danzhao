@@ -582,45 +582,67 @@ def init_db() -> None:
             conn.execute(
                 "INSERT OR REPLACE INTO settings(key, value) VALUES ('scoring_version', '3')"
             )
-        # 幂等初始化内置评分规则版本（默认保持 v3-legacy 为激活基线，不覆盖历史数据）
+        # 幂等初始化内置评分规则版本（先查后补，避免读路径反复 INSERT OR IGNORE 推高自增序号）
         from .scoring_v4 import (
             DEFAULT_V4_VERSION_CODE,
             ENGINE_V3,
             ENGINE_V4,
             LEGACY_V3_VERSION_CODE,
+            SCHOOL_V4_VERSION_CODE,
             default_v4_config,
+            school_v4_config,
         )
+        existing_codes = {
+            str(r["version_code"])
+            for r in conn.execute("SELECT version_code FROM scoring_rule_versions").fetchall()
+        }
         has_active = conn.execute(
             "SELECT 1 FROM scoring_rule_versions WHERE is_active = 1 LIMIT 1"
         ).fetchone() is not None
         now_ts = now_iso()
-        conn.execute(
-            "INSERT OR IGNORE INTO scoring_rule_versions "
-            "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
-            "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-            (
-                LEGACY_V3_VERSION_CODE,
-                ENGINE_V3,
-                "旧版评分引擎（v3 基线）",
-                json.dumps({"grade_a": 32, "grade_b": 16}, ensure_ascii=False),
-                "保留既有 A/B/C 评分规则作为基线，支持随时一键回退",
-                0 if has_active else 1,
-                now_ts,
-            ),
-        )
-        conn.execute(
-            "INSERT OR IGNORE INTO scoring_rule_versions "
-            "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
-            "VALUES (?, ?, ?, ?, ?, 1, 0, ?)",
-            (
-                DEFAULT_V4_VERSION_CODE,
-                ENGINE_V4,
-                "新版 100 分制引擎（默认权重）",
-                json.dumps(default_v4_config(), ensure_ascii=False),
-                "7 维 100 分制（25/20/15/15/10/10/5），S/A/B/C 四级（75/50/25），地域独立筛选不加分",
-                now_ts,
-            ),
-        )
+        if LEGACY_V3_VERSION_CODE not in existing_codes:
+            conn.execute(
+                "INSERT OR IGNORE INTO scoring_rule_versions "
+                "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+                (
+                    LEGACY_V3_VERSION_CODE,
+                    ENGINE_V3,
+                    "旧版评分引擎（v3 基线）",
+                    json.dumps({"grade_a": 32, "grade_b": 16}, ensure_ascii=False),
+                    "保留既有 A/B/C 评分规则作为基线，支持随时一键回退",
+                    0 if has_active else 1,
+                    now_ts,
+                ),
+            )
+        if DEFAULT_V4_VERSION_CODE not in existing_codes:
+            conn.execute(
+                "INSERT OR IGNORE INTO scoring_rule_versions "
+                "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 1, 0, ?)",
+                (
+                    DEFAULT_V4_VERSION_CODE,
+                    ENGINE_V4,
+                    "新版 100 分制引擎（通用单招默认）",
+                    json.dumps(default_v4_config(), ensure_ascii=False),
+                    "7 维 100 分制（25/20/15/15/10/10/5），S/A/B/C 四级（75/50/25），地域独立筛选不加分",
+                    now_ts,
+                ),
+            )
+        if SCHOOL_V4_VERSION_CODE not in existing_codes:
+            conn.execute(
+                "INSERT OR IGNORE INTO scoring_rule_versions "
+                "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 1, 0, ?)",
+                (
+                    SCHOOL_V4_VERSION_CODE,
+                    ENGINE_V4,
+                    "本校招生评分版（株洲科技职业学院）",
+                    json.dumps(school_v4_config(), ensure_ascii=False),
+                    "7 维 100 分制 + 本校直询(+25)/五大专业群与低分保底(+10~22)/竞品溢出(+8)，排斥民办封顶 C 类、未设专业封顶 B 类",
+                    now_ts,
+                ),
+            )
 
 
 INTERNAL_META_KEYS = {"schema_ready", "scoring_version", "compare_v4_version_id"}

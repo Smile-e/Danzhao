@@ -518,7 +518,10 @@ class IdentityBrowserE2ETests(unittest.TestCase):
             page.wait_for_selector(".ant-modal-content")
             page.locator(".ant-modal-content button", has_text="预览待补全数量").click()
             page.wait_for_timeout(500)
-            self.assertIn("预计待补全", page.locator(".ant-modal-content").inner_text())
+            modal_text = page.locator(".ant-modal-content").inner_text()
+            self.assertIn("候选共 3 条", modal_text)
+            self.assertIn("可补全 1 条", modal_text)
+            self.assertIn("自动跳过 2 条", modal_text)
 
             page.locator(".ant-modal-content button", has_text="开始批量补全").click()
             page.wait_for_timeout(500)
@@ -634,7 +637,34 @@ class IdentityBrowserE2ETests(unittest.TestCase):
         page = self.browser.new_page(viewport={"width": 1440, "height": 900})
         page_errors: list[str] = []
         page.on("pageerror", lambda err: page_errors.append(str(err)))
+        req_count = {"n": 0}
+        delayed_route: list = []
+
+        def handle_preview(route) -> None:
+            if route.request.method != "POST":
+                route.continue_()
+                return
+            req_count["n"] += 1
+            if req_count["n"] == 1:
+                # 第 1 次预览故意滞留，模拟慢响应乱序晚到
+                delayed_route.append(route)
+                return
+            route.fulfill(
+                status=200,
+                content_type="application/json; charset=utf-8",
+                body=json.dumps({
+                    "ok": True,
+                    "scope_type": "all",
+                    "total_candidates": 3,
+                    "eligible": 1,
+                    "skipped": 2,
+                    "skip_reasons": {"已获取抖音号": 2},
+                    "preview_signature": "sig_new_fast",
+                }, ensure_ascii=False),
+            )
+
         try:
+            page.route("**/api/identity/batch/preview", handle_preview)
             page.goto(f"http://127.0.0.1:{self.port}/", wait_until="networkidle")
             page.wait_for_selector("tbody tr.ant-table-row")
             page.locator("tbody tr.ant-table-row .ant-checkbox-input").first.check()
@@ -642,11 +672,48 @@ class IdentityBrowserE2ETests(unittest.TestCase):
             page.get_by_role("button", name="补全所选抖音号").click()
             page.wait_for_selector(".ant-modal-content")
             self.assertIn("当前已勾选的线索（1 条）", page.locator(".ant-modal-content").inner_text())
+
+            # 1) 发起第 1 次预览（被挂起模拟网络慢响应）
             page.get_by_role("button", name="预览待补全数量").click()
-            page.wait_for_timeout(500)
-            self.assertIn("预计待补全", page.locator(".ant-modal-content").inner_text())
+            page.wait_for_timeout(250)
+            self.assertEqual(len(delayed_route), 1)
+
+            # 2) 在慢响应到达前切换范围，应清空旧预览并发起第 2 次快预览
+            page.locator(".ant-modal-content .ant-select-selector").click()
+            page.locator(".ant-select-item-option", has_text="全部未获取的本省真实抖音线索").click()
+            page.wait_for_timeout(200)
+            page.get_by_role("button", name="预览待补全数量").click()
+            page.wait_for_timeout(300)
+            modal_text = page.locator(".ant-modal-content").inner_text()
+            self.assertIn("候选共 3 条", modal_text)
+            self.assertIn("可补全 1 条", modal_text)
+
+            # 3) 此时第 1 次过期慢响应（故意返回 99 条）姗姗来迟，必须被前端忽略
+            delayed_route.pop(0).fulfill(
+                status=200,
+                content_type="application/json; charset=utf-8",
+                body=json.dumps({
+                    "ok": True,
+                    "scope_type": "ids",
+                    "total_candidates": 99,
+                    "eligible": 99,
+                    "skipped": 0,
+                    "skip_reasons": {},
+                    "preview_signature": "sig_stale_slow",
+                }, ensure_ascii=False),
+            )
+            page.wait_for_timeout(350)
+            modal_after = page.locator(".ant-modal-content").inner_text()
+            self.assertIn("候选共 3 条", modal_after)
+            self.assertIn("可补全 1 条", modal_after)
+            self.assertNotIn("99", modal_after)
             self.assertEqual(page_errors, [])
         finally:
+            while delayed_route:
+                try:
+                    delayed_route.pop(0).abort()
+                except Exception:
+                    pass
             page.close()
 
     def test_batch_ui_blind_mode_hides_grade_controls_and_details(self) -> None:
@@ -686,6 +753,66 @@ class IdentityBrowserE2ETests(unittest.TestCase):
             page.wait_for_timeout(400)
             self.assertNotIn("优先补全 S + A", page.locator(".ant-modal-content").inner_text())
             self.assertTrue(blind_flags and all(blind_flags), f"盲标模式请求应显式携带 blind=1: {blind_flags}")
+            self.assertEqual(page_errors, [])
+        finally:
+            page.close()
+
+    def test_ui_trash_hides_export_active_unknown_and_task_region_locked(self) -> None:
+        """E2E：验证未知活跃时间显示“活跃未知”、回收站隐藏导出并禁用批量补全、任务页全局锁省不可取消。"""
+        page = self.browser.new_page(viewport={"width": 1440, "height": 900})
+        page_errors: list[str] = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        try:
+            page.goto(f"http://127.0.0.1:{self.port}/", wait_until="networkidle")
+            page.wait_for_selector("tbody tr.ant-table-row")
+
+            # 1) 缺少评论发布时间的线索不得显示为“刚刚”，必须明确显示“活跃未知”
+            table_text = page.locator("tbody").inner_text()
+            self.assertIn("活跃未知", table_text)
+
+            # 2) 切换到回收站：导出按钮隐藏，高级筛选中的批量补全按钮禁用
+            page.locator("button", has_text="回收站").first.click()
+            page.wait_for_timeout(350)
+            self.assertEqual(page.locator("button", has_text="优先跟进导出").count(), 0)
+            self.assertEqual(page.locator("button", has_text="全部复核").count(), 0)
+            self.assertEqual(page.locator("button", has_text="当前筛选").count(), 0)
+            page.locator("button", has_text=re.compile(r"高\s*级")).click()
+            page.wait_for_timeout(200)
+            self.assertTrue(page.locator("button", has_text="批量补全抖音号").is_disabled())
+
+            # 2.5) 切回全部线索：打开优先跟进导出预览弹窗 + 展开转化排行面板
+            page.locator("button", has_text="全部").first.click()
+            page.wait_for_timeout(350)
+            page.locator("button", has_text="优先跟进导出").click()
+            page.wait_for_selector(".ant-modal-content")
+            export_modal_text = page.locator(".ant-modal-content").inner_text()
+            self.assertIn("本次将导出总人数", export_modal_text)
+            self.assertIn("确认可私信", export_modal_text)
+            self.assertIn("未检测", export_modal_text)
+            page.locator(".ant-modal-close").click()
+            page.wait_for_timeout(250)
+
+            page.locator("button", has_text="转化排行").click()
+            page.wait_for_timeout(250)
+            body_text = page.locator("body").inner_text()
+            self.assertIn("关键词转化排行", body_text)
+            self.assertIn("平台渠道转化对比", body_text)
+
+            # 2.6) 系统设置页展示真正的 SQLite 全库备份与恢复入口
+            page.locator(".ant-menu-item", has_text="系统设置").click()
+            page.wait_for_timeout(350)
+            settings_text = page.locator("body").inner_text()
+            self.assertIn("下载全库完整备份 (.db)", settings_text)
+            self.assertIn("从 .db 备份恢复全库", settings_text)
+
+            # 3) 切换到采集任务页：全局开启“只保留目标省”时，任务属地勾选框保持选中且禁用
+            page.locator(".ant-menu-item", has_text="采集任务").click()
+            page.wait_for_timeout(400)
+            region_label = page.locator("label.ant-checkbox-wrapper", has_text="只保留 IP 属地为")
+            self.assertIn("不做跨省", region_label.inner_text())
+            region_input = region_label.locator("input[type='checkbox']")
+            self.assertTrue(region_input.is_checked())
+            self.assertTrue(region_input.is_disabled())
             self.assertEqual(page_errors, [])
         finally:
             page.close()

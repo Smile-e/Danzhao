@@ -341,7 +341,7 @@ export const AppShell: React.FC = () => {
           {
             key: 'import',
             icon: <Upload className="w-4 h-4" />,
-            label: '数据导入',
+            label: '回填与导入',
           },
           {
             key: 'settings',

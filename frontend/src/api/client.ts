@@ -168,6 +168,18 @@ export function buildFilterParams(
   return params;
 }
 
+export function buildFilterPayload(
+  filters: LeadFilters,
+  blindMode: boolean,
+): Record<string, string> {
+  const params = buildFilterParams(filters, blindMode);
+  const out: Record<string, string> = {};
+  params.forEach((value, key) => {
+    out[key] = value;
+  });
+  return out;
+}
+
 export function defaultFilters(cleanMode = false): LeadFilters {
   return {
     q: '',

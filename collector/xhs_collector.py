@@ -962,8 +962,11 @@ def run_task(task_id: int) -> int:
 
     cfg = task.get("config") or {}
     edition_info = get_edition_info(cfg.get("xhs_site_edition") or settings.get("xhs_site_edition") or "cn")
-    target_province = str(settings.get("province") or "湖南")
-    only_target_province = bool(cfg.get("only_target_province", settings.get("only_target_province", True)))
+    target_province, only_target_province, _ = service.resolve_task_region_scope(
+        settings,
+        requested_only_target_province=cfg.get("only_target_province"),
+        requested_province=cfg.get("target_province"),
+    )
     allow_text_fallback = bool(settings.get("xhs_allow_text_region_fallback", True))
     school_profile = parse_school_profile(settings)
 
@@ -1451,11 +1454,18 @@ def run_task(task_id: int) -> int:
 
                         with db.session() as conn:
                             if records:
-                                ing = service.ingest_records(conn, records, task_id=task_id)
+                                ing = service.ingest_records(
+                                    conn,
+                                    records,
+                                    task_id=task_id,
+                                    only_target_province=only_target_province,
+                                    target_province=target_province,
+                                )
                                 stats["new_leads"] += ing["new_leads"]
                                 stats["updated_leads"] += ing["updated_leads"]
                                 stats["new_evidence"] += ing["new_evidence"]
                                 stats["skipped"] += ing["skipped"]
+                                stats["filtered_region"] += ing.get("filtered_region", 0)
                             if item["is_target"]:
                                 service.mark_watched_video_scanned(
                                     conn, video_id=resolved_nid or nid, url=item["note_url"], platform="xiaohongshu"

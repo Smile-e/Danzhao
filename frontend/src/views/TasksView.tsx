@@ -117,6 +117,9 @@ export const TasksView: React.FC<TasksViewProps> = ({
     [platform, targetVideosText],
   );
 
+  const globalOnlyProvince = Boolean(Number(settings?.only_target_province ?? 1));
+  const effectiveIpFilter = globalOnlyProvince ? true : ipFilter;
+
   // Sync initial defaults from settings once (avoid clobbering user edits during polling)
   const settingsHydratedRef = useRef(false);
   useEffect(() => {
@@ -129,6 +132,12 @@ export const TasksView: React.FC<TasksViewProps> = ({
       if (ed === 'global' || ed === 'cn') setXhsEdition(ed);
     }
   }, [settings]);
+
+  useEffect(() => {
+    if (globalOnlyProvince) {
+      setIpFilter(true);
+    }
+  }, [globalOnlyProvince]);
 
   // Initialize default selection once keywords load
   useEffect(() => {
@@ -223,7 +232,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
           max_comments_per_video: maxComments,
           comment_max_age_days: Number(commentMaxAgeDays || 30),
           include_replies: includeReplies,
-          only_target_province: ipFilter,
+          only_target_province: effectiveIpFilter,
         }),
       });
       message.success(`${isXhs ? '小红书常盯笔记' : '常盯视频'}回扫任务 #${res.task?.id} 已启动`);
@@ -315,7 +324,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
         keywords: allKeywords,
         target_videos: targetUrls,
         target_video_label: targetVideoLabel.trim() || (platform === 'xiaohongshu' ? '定向笔记' : '定向视频'),
-        only_target_province: ipFilter,
+        only_target_province: effectiveIpFilter,
         max_videos_per_keyword: maxVideos,
         max_comments_per_video: maxComments,
         publish_time: Number(publishTime),
@@ -785,8 +794,17 @@ export const TasksView: React.FC<TasksViewProps> = ({
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-black/[0.055]">
             <div className="flex flex-wrap items-center gap-5 text-[12.5px]">
-              <Checkbox checked={ipFilter} onChange={(e) => setIpFilter(e.target.checked)}>
+              <Checkbox
+                checked={effectiveIpFilter}
+                disabled={globalOnlyProvince}
+                onChange={(e) => setIpFilter(e.target.checked)}
+              >
                 只保留 IP 属地为 <strong>{province}</strong> 的真实评论
+                <span className="ml-1.5 text-[11.5px] text-[#86868b]">
+                  {globalOnlyProvince
+                    ? '（系统设置已强制开启，不做跨省）'
+                    : '（全局跨省已放开；勾选后仅限制本任务采集与入库）'}
+                </span>
               </Checkbox>
               <Checkbox checked={includeReplies} onChange={(e) => setIncludeReplies(e.target.checked)}>
                 自动展开楼中楼二级回复（{platform === 'xiaohongshu' ? '每笔记' : '每视频'}最多 5 处）

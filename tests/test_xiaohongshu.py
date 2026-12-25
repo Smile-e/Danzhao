@@ -484,14 +484,24 @@ class XiaohongshuIntegrationTests(unittest.TestCase):
             recent = xhs_collector._recent_scanned_note_ids(conn, 24)
             self.assertIn("zero_comment_note_abc123", recent)
 
-            # 3. 常盯视频回扫兼容 max_comments_per_video 与 only_target_province
+            # 3. 常盯视频回扫兼容 max_comments_per_video 与属地强约束（全局开启时不放开跨省，全局关闭时尊重任务设置）
             service.add_watched_videos(conn, ["https://www.douyin.com/video/7712345678901234567"], label="测试常盯")
-            payload = service.build_watchlist_task_payload(
+            payload_locked = service.build_watchlist_task_payload(
                 conn,
                 {"max_comments_per_video": 35, "only_target_province": False},
             )
-            self.assertEqual(payload["config"]["max_comments"], 35)
-            self.assertFalse(payload["config"]["only_target_province"])
+            self.assertEqual(payload_locked["config"]["max_comments"], 35)
+            self.assertTrue(payload_locked["config"]["only_target_province"])
+            self.assertEqual(payload_locked["config"]["target_province"], "湖南")
+
+            service.save_settings(conn, {"only_target_province": False})
+            payload_open = service.build_watchlist_task_payload(
+                conn,
+                {"max_comments_per_video": 35, "only_target_province": False},
+            )
+            self.assertEqual(payload_open["config"]["max_comments"], 35)
+            self.assertFalse(payload_open["config"]["only_target_province"])
+            service.save_settings(conn, {"only_target_province": True})
 
     def test_material_seller_detection_vs_real_student_questions(self):
         from app import scoring, scoring_v4

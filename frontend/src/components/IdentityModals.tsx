@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -12,7 +12,7 @@ import {
   message,
 } from 'antd';
 import { Pause, Play, RefreshCw, RotateCcw, Square } from 'lucide-react';
-import { api, fmtDateTime } from '../api/client';
+import { api, buildFilterParams, buildFilterPayload, fmtDateTime } from '../api/client';
 import type { LeadFilters } from '../types/radar';
 
 interface IdentityProgressModalProps {
@@ -178,13 +178,34 @@ export const BatchIdentityModal: React.FC<BatchIdentityModalProps> = ({
   const [job, setJob] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [acting, setActing] = useState(false);
+  const previewReqIdRef = useRef(0);
+
+  const isFilteredUnsupported = filters.deleted === '1' || filters.platform === 'xiaohongshu';
+  const filterKey = useMemo(() => buildFilterParams(filters, blindMode).toString(), [filters, blindMode]);
+  const selectedKey = useMemo(() => selectedIds.join(','), [selectedIds]);
 
   useEffect(() => {
     if (open) {
-      if (initialScope) setScope(initialScope);
+      const nextScope =
+        initialScope === 'filtered' && isFilteredUnsupported
+          ? 'all_real'
+          : (initialScope || (isFilteredUnsupported ? 'all_real' : 'filtered'));
+      setScope(nextScope);
+      setPreview(null);
+      previewReqIdRef.current += 1;
       loadBatchState();
+    } else {
+      setPreview(null);
+      previewReqIdRef.current += 1;
     }
-  }, [open, initialScope]);
+  }, [open, initialScope, isFilteredUnsupported]);
+
+  useEffect(() => {
+    // 切换范围、筛选条件、勾选集合或盲标模式时，立刻清空旧预览、释放按钮加载态并作废在途预览响应
+    setPreview(null);
+    setActing(false);
+    previewReqIdRef.current += 1;
+  }, [scope, filterKey, selectedKey, blindMode]);
 
   const loadBatchState = async () => {
     setLoading(true);
@@ -222,7 +243,7 @@ export const BatchIdentityModal: React.FC<BatchIdentityModalProps> = ({
     if (scope === 'selected') {
       payload.ids = selectedIds;
     } else if (scope === 'filtered') {
-      payload.filters = { ...filters };
+      payload.filters = buildFilterPayload(filters, blindMode);
     } else if (scope === 'grade_a') {
       payload.grade = 'S,A';
     }
@@ -230,23 +251,33 @@ export const BatchIdentityModal: React.FC<BatchIdentityModalProps> = ({
   };
 
   const handlePreview = async () => {
+    const reqId = ++previewReqIdRef.current;
+    setPreview(null);
     setActing(true);
     try {
       const res = await api('/api/identity/batch/preview', {
         method: 'POST',
         body: JSON.stringify(buildPayload()),
       });
+      if (reqId !== previewReqIdRef.current) {
+        return null;
+      }
       setPreview(res);
       return res;
     } catch (err: any) {
-      message.error(err?.message || '预览失败');
+      if (reqId === previewReqIdRef.current) {
+        message.error(err?.message || '预览失败');
+      }
       return null;
     } finally {
-      setActing(false);
+      if (reqId === previewReqIdRef.current) {
+        setActing(false);
+      }
     }
   };
 
   const handleStart = async () => {
+    const reqId = ++previewReqIdRef.current;
     setActing(true);
     try {
       let sig = preview?.preview_signature;
@@ -255,6 +286,9 @@ export const BatchIdentityModal: React.FC<BatchIdentityModalProps> = ({
           method: 'POST',
           body: JSON.stringify(buildPayload()),
         });
+        if (reqId !== previewReqIdRef.current) {
+          return;
+        }
         setPreview(pv);
         if (!pv?.eligible) {
           message.warning('当前范围内没有可补全的抖音线索（已获取、人工录入、小红书或私密/注销账号会自动跳过）');
@@ -266,14 +300,21 @@ export const BatchIdentityModal: React.FC<BatchIdentityModalProps> = ({
         method: 'POST',
         body: JSON.stringify(buildPayload(sig)),
       });
+      if (reqId !== previewReqIdRef.current) {
+        return;
+      }
       setJob(res.job);
       setPreview(null);
       message.success(`批量补全任务 #${res.job?.id} 已启动`);
       onJobChanged();
     } catch (err: any) {
-      message.error(err?.message || '启动批量补全失败');
+      if (reqId === previewReqIdRef.current) {
+        message.error(err?.message || '启动批量补全失败');
+      }
     } finally {
-      setActing(false);
+      if (reqId === previewReqIdRef.current) {
+        setActing(false);
+      }
     }
   };
 
@@ -374,7 +415,13 @@ export const BatchIdentityModal: React.FC<BatchIdentityModalProps> = ({
                     value={scope}
                     onChange={(v) => { setScope(v); setPreview(null); }}
                     options={[
-                      { value: 'filtered', label: '当前筛选条件下的抖音线索' },
+                      {
+                        value: 'filtered',
+                        label: isFilteredUnsupported
+                          ? '当前筛选条件下的抖音线索（当前为小红书或回收站，不可用）'
+                          : '当前筛选条件下的抖音线索',
+                        disabled: isFilteredUnsupported,
+                      },
                       { value: 'selected', label: `当前已勾选的线索（${selectedIds.length} 条）`, disabled: selectedIds.length === 0 },
                       ...(!blindMode ? [{ value: 'grade_a', label: '优先补全 S + A 核心高意向' }] : []),
                       { value: 'all_real', label: '全部未获取的本省真实抖音线索' },

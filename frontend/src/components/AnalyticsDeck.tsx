@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { Button, Segmented } from 'antd';
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { Button, Segmented, Table, Tag } from 'antd';
+import { ChevronDown, ChevronUp, Trophy } from 'lucide-react';
 import type { EChartsCoreOption } from 'echarts/core';
 import { EChartBox } from './EChartBox';
 import type { LeadFilters, OverviewData } from '../types/radar';
@@ -10,6 +10,12 @@ interface AnalyticsDeckProps {
   filters: LeadFilters;
   blindMode: boolean;
   onToggleFilter: (key: keyof LeadFilters, value: string) => void;
+}
+
+function fmtRatio(num: number, den: number, pct?: number | null): string {
+  if (den <= 0) return '0/0 (—)';
+  const p = pct !== undefined && pct !== null ? pct : Math.round((num / den) * 1000) / 10;
+  return `${num}/${den} (${p}%)`;
 }
 
 function buildHBarOption(
@@ -78,9 +84,11 @@ export const AnalyticsDeck: React.FC<AnalyticsDeckProps> = ({
   onToggleFilter,
 }) => {
   const [expanded, setExpanded] = useState(false);
-  const [tab, setTab] = useState<'profile' | 'source'>('profile');
+  const [tab, setTab] = useState<'conversion' | 'profile' | 'source'>('conversion');
 
   const kpis = overview?.kpis;
+  const conv = overview?.conversion;
+  const funnel = conv?.funnel;
   const total = kpis?.total || 0;
   const saCount = (kpis?.grade_s || 0) + (kpis?.grade_a || 0);
   const saPct = total > 0 ? Math.round((saCount / total) * 100) : 0;
@@ -161,25 +169,49 @@ export const AnalyticsDeck: React.FC<AnalyticsDeckProps> = ({
     <div className="bg-white rounded-[10px] border border-gray-200 overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-gray-100">
         <div className="flex items-center gap-3">
-          <span className="text-[13px] font-medium text-gray-800">生源结构分析</span>
+          <span className="text-[13px] font-medium text-gray-800">生源结构与转化排行</span>
           {expanded && (
             <Segmented
               size="small"
               value={tab}
-              onChange={(v) => setTab(v as 'profile' | 'source')}
+              onChange={(v) => setTab(v as 'conversion' | 'profile' | 'source')}
               options={[
+                { label: '转化排行', value: 'conversion' },
                 { label: '画像与需求', value: 'profile' },
                 { label: '意向与来源', value: 'source' },
               ]}
             />
           )}
         </div>
-        <div className="flex items-center gap-4 text-[12.5px] text-gray-500 tabular-nums">
+        <div className="flex items-center gap-3.5 text-[12.5px] text-gray-500 tabular-nums">
           <span>高意向占比 <strong className="text-gray-900 font-semibold">{saPct}%</strong></span>
           <span className="text-gray-200">|</span>
-          <span>已转化 <strong className="text-gray-900 font-semibold">{kpis?.converted || 0}</strong></span>
+          <span>
+            已跟进 <strong className="text-gray-900 font-semibold">{funnel?.followed ?? 0}/{total}</strong>
+          </span>
           <span className="text-gray-200">|</span>
-          <span>评论证据 <strong className="text-gray-900 font-semibold">{kpis?.evidences || 0}</strong></span>
+          <span>
+            已转化 <strong className="text-emerald-700 font-semibold">{kpis?.converted || 0}</strong>
+          </span>
+          <span className="text-gray-200">|</span>
+          <Button
+            type="text"
+            size="small"
+            className="!px-2 !h-6 text-[12px] text-[#0071e3] hover:!text-[#005bb5] font-medium"
+            icon={<Trophy className="w-3.5 h-3.5" />}
+            onClick={() => {
+              if (!expanded) {
+                setTab('conversion');
+                setExpanded(true);
+              } else if (tab !== 'conversion') {
+                setTab('conversion');
+              } else {
+                setExpanded(false);
+              }
+            }}
+          >
+            {expanded && tab === 'conversion' ? '收起排行' : '转化排行'}
+          </Button>
           <Button
             type="text"
             size="small"
@@ -194,7 +226,237 @@ export const AnalyticsDeck: React.FC<AnalyticsDeckProps> = ({
         </div>
       </div>
 
-      {expanded && (
+      {expanded && tab === 'conversion' && (
+        <div className="p-4 space-y-4">
+          {/* Funnel Strip with numerator/denominator */}
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-center">
+            {[
+              { label: '在库线索', val: `${funnel?.total ?? total}`, sub: `已导出 ${funnel?.exported ?? 0}` },
+              { label: '已跟进', val: `${funnel?.followed ?? 0}/${funnel?.total ?? total}`, sub: `跟进率 ${funnel?.followed_rate ?? 0}%` },
+              { label: '有效推进', val: `${funnel?.effective ?? 0}/${funnel?.total ?? total}`, sub: `占比 ${funnel?.effective_rate ?? 0}%` },
+              { label: '已转化报名', val: `${funnel?.converted ?? 0}/${funnel?.total ?? total}`, sub: `转化率 ${funnel?.conversion_rate ?? 0}%`, accent: true },
+              { label: '已标无效', val: `${funnel?.invalid ?? 0}/${funnel?.total ?? total}`, sub: '已跟进中淘汰' },
+            ].map((item) => (
+              <div
+                key={item.label}
+                className={`rounded-lg border px-3 py-2 ${
+                  item.accent ? 'border-emerald-200 bg-emerald-50/50' : 'border-slate-200/80 bg-[#fafbfd]'
+                }`}
+              >
+                <div className="text-[11.5px] text-slate-500">{item.label}</div>
+                <div className={`text-[18px] font-bold tabular-nums mt-0.5 ${item.accent ? 'text-emerald-700' : 'text-slate-900'}`}>
+                  {item.val}
+                </div>
+                <div className="text-[11px] text-slate-400 tabular-nums">{item.sub}</div>
+              </div>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* 关键词转化排行 */}
+            <div className="rounded-lg border border-slate-200/80 p-3">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[13px] font-semibold text-slate-800">关键词转化排行（Top 15）</span>
+                <span className="text-[11px] text-slate-400">点击关键词可筛选</span>
+              </div>
+              <Table
+                size="small"
+                pagination={false}
+                scroll={{ y: 220 }}
+                rowKey="keyword"
+                dataSource={conv?.by_keyword || []}
+                locale={{ emptyText: '暂无关键词数据' }}
+                columns={[
+                  {
+                    title: '来源关键词',
+                    dataIndex: 'keyword',
+                    ellipsis: true,
+                    render: (kw: string) => (
+                      <button
+                        type="button"
+                        onClick={() => onToggleFilter('keyword', kw)}
+                        className={`text-left text-[12px] bg-transparent border-0 p-0 cursor-pointer hover:underline ${
+                          filters.keyword === kw ? 'text-[#0071e3] font-semibold' : 'text-slate-800'
+                        }`}
+                      >
+                        {kw}
+                      </button>
+                    ),
+                  },
+                  {
+                    title: '高意向',
+                    key: 'hi',
+                    width: 82,
+                    align: 'right',
+                    className: 'tabular-nums text-[12px]',
+                    render: (_, r: any) => `${r.high_intent ?? 0}/${r.total}`,
+                  },
+                  {
+                    title: '已跟进',
+                    key: 'fol',
+                    width: 78,
+                    align: 'right',
+                    className: 'tabular-nums text-[12px]',
+                    render: (_, r: any) => `${r.followed}/${r.total}`,
+                  },
+                  {
+                    title: '已转化',
+                    key: 'conv',
+                    width: 108,
+                    align: 'right',
+                    className: 'tabular-nums text-[12px]',
+                    render: (_, r: any) => (
+                      <span className={r.converted > 0 ? 'text-emerald-700 font-semibold' : 'text-slate-500'}>
+                        {fmtRatio(r.converted, r.total, r.conversion_rate)}
+                      </span>
+                    ),
+                  },
+                ]}
+              />
+            </div>
+
+            <div className="space-y-4">
+              {/* 渠道转化对比 */}
+              <div className="rounded-lg border border-slate-200/80 p-3">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-[13px] font-semibold text-slate-800">平台渠道转化对比</span>
+                  <span className="text-[11px] text-slate-400">小样本同时展示分子/分母</span>
+                </div>
+                <Table
+                  size="small"
+                  pagination={false}
+                  rowKey="platform"
+                  dataSource={conv?.by_platform || []}
+                  columns={[
+                    {
+                      title: '渠道',
+                      dataIndex: 'label',
+                      render: (lbl: string, r: any) => (
+                        <button
+                          type="button"
+                          onClick={() => onToggleFilter('platform', r.platform)}
+                          className={`text-[12px] bg-transparent border-0 p-0 cursor-pointer hover:underline ${
+                            filters.platform === r.platform ? 'text-[#0071e3] font-semibold' : 'text-slate-800'
+                          }`}
+                        >
+                          {lbl}
+                        </button>
+                      ),
+                    },
+                    {
+                      title: 'S+A 占比',
+                      key: 'hi',
+                      align: 'right',
+                      className: 'tabular-nums text-[12px]',
+                      render: (_, r: any) => fmtRatio(r.high_intent ?? 0, r.total, r.high_intent_rate),
+                    },
+                    {
+                      title: '已跟进',
+                      key: 'fol',
+                      align: 'right',
+                      className: 'tabular-nums text-[12px]',
+                      render: (_, r: any) => `${r.followed}/${r.total}`,
+                    },
+                    {
+                      title: '已转化',
+                      key: 'conv',
+                      align: 'right',
+                      className: 'tabular-nums text-[12px]',
+                      render: (_, r: any) => (
+                        <span className={r.converted > 0 ? 'text-emerald-700 font-semibold' : 'text-slate-500'}>
+                          {fmtRatio(r.converted, r.total, r.conversion_rate)}
+                        </span>
+                      ),
+                    },
+                  ]}
+                />
+              </div>
+
+              {/* 意向等级转化验证 + 专业群排行 */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-lg border border-slate-200/80 p-3">
+                  <div className="text-[12.5px] font-semibold text-slate-800 mb-2">意向等级转化验证</div>
+                  <Table
+                    size="small"
+                    pagination={false}
+                    rowKey="grade"
+                    dataSource={conv?.by_grade || []}
+                    columns={[
+                      {
+                        title: '等级',
+                        dataIndex: 'grade',
+                        width: 56,
+                        render: (g: string) => (
+                          <Tag
+                            color={g === 'S' ? 'purple' : g === 'A' ? 'blue' : 'default'}
+                            className="!m-0 cursor-pointer"
+                            onClick={() => onToggleFilter('grade', g)}
+                          >
+                            {g}
+                          </Tag>
+                        ),
+                      },
+                      {
+                        title: '跟进',
+                        key: 'fol',
+                        align: 'right',
+                        className: 'tabular-nums text-[12px]',
+                        render: (_, r: any) => `${r.followed}/${r.total}`,
+                      },
+                      {
+                        title: '转化',
+                        key: 'conv',
+                        align: 'right',
+                        className: 'tabular-nums text-[12px]',
+                        render: (_, r: any) => fmtRatio(r.converted, r.total, r.conversion_rate),
+                      },
+                    ]}
+                  />
+                </div>
+
+                <div className="rounded-lg border border-slate-200/80 p-3">
+                  <div className="text-[12.5px] font-semibold text-slate-800 mb-2">专业群转化排行</div>
+                  <Table
+                    size="small"
+                    pagination={false}
+                    rowKey="major"
+                    dataSource={conv?.by_major || []}
+                    locale={{ emptyText: '暂无专业群命中' }}
+                    columns={[
+                      {
+                        title: '专业群',
+                        dataIndex: 'major',
+                        ellipsis: true,
+                        render: (m: string) => (
+                          <button
+                            type="button"
+                            onClick={() => onToggleFilter('matched_major', m)}
+                            className={`text-left text-[12px] bg-transparent border-0 p-0 cursor-pointer hover:underline ${
+                              filters.matched_major === m ? 'text-[#0071e3] font-semibold' : 'text-slate-800'
+                            }`}
+                          >
+                            {m}
+                          </button>
+                        ),
+                      },
+                      {
+                        title: '转化',
+                        key: 'conv',
+                        width: 92,
+                        align: 'right',
+                        className: 'tabular-nums text-[12px]',
+                        render: (_, r: any) => fmtRatio(r.converted, r.total, r.conversion_rate),
+                      },
+                    ]}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {expanded && tab !== 'conversion' && (
         <div className="p-4 grid grid-cols-1 md:grid-cols-3 gap-6">
           {tab === 'profile' ? (
             <>

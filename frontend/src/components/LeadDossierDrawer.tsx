@@ -505,7 +505,14 @@ export const LeadDossierDrawer: React.FC<LeadDossierDrawerProps> = ({
                     </a>
                   )}
                   <span>属地：{lead.ip_location || lead.region || (lead.mentioned_region ? `文本:${lead.mentioned_region}` : '未知')}</span>
-                  <span className="tabular-nums">活跃：{fmtRelative(lead.last_active_at || lead.last_seen)}</span>
+                  <span className="tabular-nums">
+                    活跃：{lead.last_active_at ? fmtRelative(lead.last_active_at) : '活跃未知'}
+                  </span>
+                  {(lead.last_collected_at || lead.last_seen) && (
+                    <span className="tabular-nums text-slate-400">
+                      采集：{fmtRelative(lead.last_collected_at || lead.last_seen)}
+                    </span>
+                  )}
                 </div>
               )}
 

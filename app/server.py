@@ -860,15 +860,26 @@ class RadarHandler(BaseHTTPRequestHandler):
     def _error(self, message: str, status: int = 400) -> None:
         self._json({"ok": False, "error": message}, status)
 
-    def _read_json(self) -> Dict[str, Any]:
+    def _read_raw_body(self, max_bytes: int) -> bytes:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise service.ServiceError("无效的请求长度")
+        if length <= 0:
+            return b""
+        if length > max_bytes:
+            raise service.ServiceError(f"上传内容过大（上限 {max_bytes // (1024 * 1024)} MB）")
+        return self.rfile.read(length)
+
+    def _read_json(self, max_bytes: int = 8 * 1024 * 1024) -> Dict[str, Any]:
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             raise service.ServiceError("无效的请求长度")
         if length <= 0:
             return {}
-        if length > 8 * 1024 * 1024:
-            raise service.ServiceError("请求内容过大（上限 8 MB）")
+        if length > max_bytes:
+            raise service.ServiceError(f"请求内容过大（上限 {max_bytes // (1024 * 1024)} MB）")
         raw = self.rfile.read(length)
         try:
             payload = json.loads(raw.decode("utf-8"))
@@ -905,7 +916,22 @@ class RadarHandler(BaseHTTPRequestHandler):
             return
         try:
             query = self._query()
-            payload = self._read_json() if method in ("POST", "PATCH", "PUT") else {}
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            is_binary_upload = (
+                method == "POST"
+                and path in ("/api/system/restore", "/api/leads/backfill/preview", "/api/leads/backfill/apply")
+                and ("application/octet-stream" in ctype or "application/x-sqlite3" in ctype or "spreadsheetml" in ctype)
+            )
+            if is_binary_upload:
+                max_sz = 64 * 1024 * 1024 if path == "/api/system/restore" else 16 * 1024 * 1024
+                payload = {"_raw_bytes": self._read_raw_body(max_sz)}
+            elif method in ("POST", "PATCH", "PUT"):
+                max_json = 90 * 1024 * 1024 if path == "/api/system/restore" else (
+                    24 * 1024 * 1024 if path.startswith("/api/leads/backfill/") else 8 * 1024 * 1024
+                )
+                payload = self._read_json(max_bytes=max_json)
+            else:
+                payload = {}
             self._route_api(method, path, query, payload)
         except service.ServiceError as exc:
             self._error(str(exc), HTTPStatus.BAD_REQUEST)
@@ -971,6 +997,50 @@ class RadarHandler(BaseHTTPRequestHandler):
                 "db_path": str(db.DB_PATH),
             })
             return
+        if method == "GET" and path == "/api/system/backup":
+            from . import ops_features
+            raw_bytes, meta = ops_features.create_sqlite_backup_bytes(db.DB_PATH)
+            ts = datetime.now().strftime("%Y%m%d_%H%M")
+            ascii_name = f"danzhao_full_backup_{ts}.db"
+            utf8_name = f"单招线索雷达_全库备份_{ts}.db"
+            headers = {
+                "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(utf8_name)}",
+                "Cache-Control": "no-store",
+                "X-Backup-Integrity": str(meta.get("integrity", "ok")),
+            }
+            self._send(200, raw_bytes, "application/x-sqlite3", headers)
+            return
+        if method == "POST" and path == "/api/system/restore":
+            import base64
+            from . import ops_features
+            raw_bytes = payload.get("_raw_bytes")
+            if raw_bytes is None:
+                b64 = payload.get("backup_base64")
+                if not isinstance(b64, str) or not b64.strip():
+                    raise service.ServiceError("请上传 SQLite (.db) 全库备份文件")
+                try:
+                    raw_bytes = base64.b64decode(b64.split(",", 1)[-1], validate=False)
+                except Exception:
+                    raise service.ServiceError("备份文件解码失败")
+            is_preview = (
+                query.get("preview") in ("1", "true")
+                or service._truthy(payload.get("preview"))
+            )
+            if is_preview:
+                result = ops_features.inspect_sqlite_backup_bytes(raw_bytes, db.DB_PATH)
+                self._json(result)
+                return
+            if self.manager.is_batch_active():
+                raise service.ServiceError("当前有批量补全任务正在运行，请先停止后再恢复全库")
+            with db.session() as conn:
+                running_real = conn.execute(
+                    "SELECT id FROM tasks WHERE mode = 'real' AND status IN ('queued', 'running', 'stopping', 'waiting_verification') LIMIT 1"
+                ).fetchone()
+                if running_real:
+                    raise service.ServiceError(f"当前有采集任务 #{running_real['id']} 正在运行，请先停止后再恢复全库")
+            result = ops_features.restore_sqlite_backup_bytes(raw_bytes, db.DB_PATH)
+            self._json(result)
+            return
         if method == "POST" and path == "/api/system/login":
             self._json(
                 self.manager.launch_login(
@@ -980,8 +1050,62 @@ class RadarHandler(BaseHTTPRequestHandler):
             )
             return
         if method == "GET" and path == "/api/overview":
+            blind = query.get("blind") in ("1", "true")
             with db.session() as conn:
-                self._json({"ok": True, **service.overview(conn)})
+                self._json({"ok": True, **service.overview(conn, blind=blind)})
+            return
+        if method == "GET" and path == "/api/analytics/conversion":
+            blind = query.get("blind") in ("1", "true")
+            with db.session() as conn:
+                self._json({"ok": True, **service.conversion_rankings(conn, blind=blind)})
+            return
+        if method == "GET" and path == "/api/leads/export/preview":
+            filters = self._lead_query(query, for_export=True)
+            with db.session() as conn:
+                result = service.preview_leads_export(conn, **filters)
+            self._json({"ok": True, **result})
+            return
+        if method == "POST" and path in ("/api/leads/backfill/preview", "/api/leads/backfill/apply"):
+            import base64
+            from . import ops_features
+            raw_bytes = payload.get("_raw_bytes")
+            csv_text = payload.get("csv_text") if isinstance(payload.get("csv_text"), str) else None
+            filename = str(payload.get("filename") or query.get("filename") or "")
+            if raw_bytes is None and csv_text is None:
+                b64 = payload.get("content_base64")
+                if isinstance(b64, str) and b64.strip():
+                    try:
+                        raw_bytes = base64.b64decode(b64.split(",", 1)[-1], validate=False)
+                    except Exception:
+                        raise service.ServiceError("上传文件内容解码失败")
+            note_mode = str(payload.get("note_mode") or query.get("note_mode") or "append").strip().lower()
+            if "skip_nickname_mismatch" in payload:
+                skip_mismatch = bool(payload.get("skip_nickname_mismatch"))
+            elif "skip_nickname_mismatch" in query:
+                skip_mismatch = service._truthy(query.get("skip_nickname_mismatch"))
+            else:
+                skip_mismatch = True
+            with db.session() as conn:
+                if path.endswith("/preview"):
+                    res = ops_features.preview_backfill_leads(
+                        conn,
+                        filename=filename,
+                        raw_bytes=raw_bytes,
+                        csv_text=csv_text,
+                        note_mode=note_mode,
+                        skip_nickname_mismatch=skip_mismatch,
+                    )
+                    res.pop("_internal_items", None)
+                else:
+                    res = ops_features.apply_backfill_leads(
+                        conn,
+                        filename=filename,
+                        raw_bytes=raw_bytes,
+                        csv_text=csv_text,
+                        note_mode=note_mode,
+                        skip_nickname_mismatch=skip_mismatch,
+                    )
+            self._json(res)
             return
         if method == "GET" and path == "/api/leads/export":
             filters = self._lead_query(query, for_export=True)

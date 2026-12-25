@@ -19,6 +19,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileSpreadsheet,
   Filter,
   MessageSquare,
   MessageSquareOff,
@@ -43,10 +44,12 @@ import {
   copyText,
   defaultFilters,
   downloadExportFile,
+  fmtDateTime,
   fmtRelative,
 } from '../api/client';
 import type { LeadFilters, LeadItem, LeadStatusKey, OverviewData } from '../types/radar';
 import { AnalyticsDeck } from '../components/AnalyticsDeck';
+import { ExportPreviewModal, type ExportPresetMode } from '../components/ExportPreviewModal';
 import { LeadDossierDrawer } from '../components/LeadDossierDrawer';
 import { BatchIdentityModal, IdentityProgressModal } from '../components/IdentityModals';
 
@@ -97,7 +100,8 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
   const [progressOpen, setProgressOpen] = useState(false);
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchInitialScope, setBatchInitialScope] = useState<'filtered' | 'selected' | 'grade_a' | 'all_real'>('filtered');
-  const [exporting, setExporting] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportModalMode, setExportModalMode] = useState<ExportPresetMode>('priority');
 
   const kpis = overview?.kpis;
   const targetYear = String(overview?.settings?.target_year || '2027');
@@ -158,19 +162,13 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
     return keys.filter((k) => Boolean(filters[k])).length + (filters.exact_douyin_id ? 1 : 0);
   }, [filters]);
 
-  const handleExport = async (fmt: 'xlsx' | 'csv') => {
-    setExporting(true);
-    try {
-      const qs = buildFilterParams(filters, blindMode);
-      const url = fmt === 'xlsx' ? `/api/leads/export.xlsx?${qs}` : `/api/leads/export?${qs}`;
-      const { filename } = await downloadExportFile(url, `单招线索.${fmt}`);
-      message.success(`已导出：${filename}`);
-      onReloadAll();
-    } catch (err: any) {
-      message.error(err?.message || '导出失败');
-    } finally {
-      setExporting(false);
+  const openExportModal = (mode: ExportPresetMode) => {
+    if (inTrash) {
+      message.warning('回收站不支持导出，请先恢复线索后再导出');
+      return;
     }
+    setExportModalMode(mode);
+    setExportModalOpen(true);
   };
 
   const handleInlineStatus = async (leadId: number, status: LeadStatusKey) => {
@@ -565,31 +563,49 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
       {
         title: '最近活跃',
         key: 'active',
-        width: 102,
-        render: (_, row) => (
-          <div className="text-[12px] text-slate-500 tabular-nums space-y-0.5 whitespace-nowrap">
-            <div>{fmtRelative(row.last_active_at || row.last_seen)}</div>
-            {row.has_contact && (
-              <span className="inline-flex items-center gap-0.5 text-[11px] text-emerald-700">
-                <Phone className="w-2.5 h-2.5" /> 有联系
-              </span>
-            )}
-            {row.dm_status === 'restricted' && (
-              <Tooltip title={row.dm_status_note || '关私信 / 需互关'}>
-                <span className="inline-flex items-center gap-0.5 text-[11px] text-[#d70015] font-medium">
-                  <MessageSquareOff className="w-2.5 h-2.5" /> 关私信
+        width: 112,
+        render: (_, row) => {
+          const collectedTs = row.last_collected_at || row.last_seen;
+          return (
+            <div className="text-[12px] text-slate-500 tabular-nums space-y-0.5 whitespace-nowrap">
+              {row.last_active_at ? (
+                <Tooltip
+                  title={`评论时间：${fmtDateTime(row.last_active_at)}${collectedTs ? ` · 最近采集：${fmtDateTime(collectedTs)}` : ''}`}
+                >
+                  <div>{fmtRelative(row.last_active_at)}</div>
+                </Tooltip>
+              ) : (
+                <Tooltip title={`评论发布时间未知${collectedTs ? ` · 最近采集：${fmtDateTime(collectedTs)}` : ''}`}>
+                  <div>
+                    <div className="text-slate-400">活跃未知</div>
+                    {collectedTs && (
+                      <div className="text-[10.5px] text-slate-400">采于 {fmtRelative(collectedTs)}</div>
+                    )}
+                  </div>
+                </Tooltip>
+              )}
+              {row.has_contact && (
+                <span className="inline-flex items-center gap-0.5 text-[11px] text-emerald-700">
+                  <Phone className="w-2.5 h-2.5" /> 有联系
                 </span>
-              </Tooltip>
-            )}
-            {row.dm_status === 'open' && (
-              <Tooltip title={row.dm_status_note || '可私信'}>
-                <span className="inline-flex items-center gap-0.5 text-[11px] text-[#248a3d]">
-                  <MessageSquare className="w-2.5 h-2.5" /> 可私信
-                </span>
-              </Tooltip>
-            )}
-          </div>
-        ),
+              )}
+              {row.dm_status === 'restricted' && (
+                <Tooltip title={row.dm_status_note || '关私信 / 需互关'}>
+                  <span className="inline-flex items-center gap-0.5 text-[11px] text-[#d70015] font-medium">
+                    <MessageSquareOff className="w-2.5 h-2.5" /> 关私信
+                  </span>
+                </Tooltip>
+              )}
+              {row.dm_status === 'open' && (
+                <Tooltip title={row.dm_status_note || '可私信'}>
+                  <span className="inline-flex items-center gap-0.5 text-[11px] text-[#248a3d]">
+                    <MessageSquare className="w-2.5 h-2.5" /> 可私信
+                  </span>
+                </Tooltip>
+              )}
+            </div>
+          );
+        },
       },
       {
         title: '',
@@ -964,23 +980,29 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
             重置
           </Button>
 
-          <div className="ml-auto flex items-center gap-1.5">
-            <Button
-              icon={<Download className="w-3.5 h-3.5" />}
-              loading={exporting}
-              onClick={() => handleExport('csv')}
-            >
-              CSV
-            </Button>
-            <Button
-              type="primary"
-              icon={<Download className="w-3.5 h-3.5" />}
-              loading={exporting}
-              onClick={() => handleExport('xlsx')}
-            >
-              导出 Excel
-            </Button>
-          </div>
+          {!inTrash && (
+            <div className="ml-auto flex items-center gap-1.5">
+              <Button
+                icon={<FileSpreadsheet className="w-3.5 h-3.5" />}
+                onClick={() => openExportModal('review_all')}
+              >
+                全部复核
+              </Button>
+              <Button
+                icon={<Download className="w-3.5 h-3.5" />}
+                onClick={() => openExportModal('current')}
+              >
+                当前筛选
+              </Button>
+              <Button
+                type="primary"
+                icon={<Download className="w-3.5 h-3.5" />}
+                onClick={() => openExportModal('priority')}
+              >
+                优先跟进导出
+              </Button>
+            </div>
+          )}
         </div>
 
         {/* Collapsible Advanced Filters */}
@@ -1113,16 +1135,27 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
               <Button size="small" icon={<UserCheck className="w-3.5 h-3.5" />} onClick={() => setProgressOpen(true)}>
                 抖音号进度
               </Button>
-              <Button
-                size="small"
-                icon={<RefreshCw className="w-3.5 h-3.5" />}
-                onClick={() => {
-                  setBatchInitialScope('filtered');
-                  setBatchOpen(true);
-                }}
+              <Tooltip
+                title={
+                  inTrash
+                    ? '回收站不支持批量补全，请先恢复到线索池'
+                    : filters.platform === 'xiaohongshu'
+                      ? '当前筛选仅限小红书线索，无需补全抖音号'
+                      : undefined
+                }
               >
-                批量补全抖音号
-              </Button>
+                <Button
+                  size="small"
+                  disabled={inTrash || filters.platform === 'xiaohongshu'}
+                  icon={<RefreshCw className="w-3.5 h-3.5" />}
+                  onClick={() => {
+                    setBatchInitialScope('filtered');
+                    setBatchOpen(true);
+                  }}
+                >
+                  批量补全抖音号
+                </Button>
+              </Tooltip>
             </div>
           </div>
         )}
@@ -1165,6 +1198,7 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
                   </Button>
                   <Button
                     size="small"
+                    disabled={filters.platform === 'xiaohongshu'}
                     onClick={() => {
                       setBatchInitialScope('selected');
                       setBatchOpen(true);
@@ -1256,6 +1290,15 @@ export const LeadsView: React.FC<LeadsViewProps> = ({
       />
 
       {/* Identity Modals */}
+      <ExportPreviewModal
+        open={exportModalOpen}
+        initialMode={exportModalMode}
+        filters={filters}
+        blindMode={blindMode}
+        onClose={() => setExportModalOpen(false)}
+        onExported={() => onReloadAll()}
+      />
+
       <IdentityProgressModal
         open={progressOpen}
         blindMode={blindMode}

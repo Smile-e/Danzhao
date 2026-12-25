@@ -678,14 +678,54 @@ def _find_legacy_evidence_match(conn: sqlite3.Connection, item: Dict[str, Any]) 
     return rows[0] if _evidence_temporal_compatible(rows[0], item) else None
 
 
+def resolve_task_region_scope(
+    settings: Dict[str, Any],
+    *,
+    requested_only_target_province: Any = None,
+    requested_province: Optional[str] = None,
+) -> Tuple[str, bool, bool]:
+    """解析任务实际生效的属地范围：(target_province, only_target_province, locked_by_global)。
+
+    口径（不做跨省优先）：
+    - 当系统设置开启全局「仅保留目标省」(only_target_province=True) 时，属于强制限制，
+      任务级不能关闭，标题筛选、评论入库与统计统一强制按目标省过滤；
+    - 当系统设置关闭全局限制时，允许任务级自行决定 only_target_province，且标题筛选、入库与统计统一遵循该快照。
+    """
+    province = _clean_text(requested_province, 20) or str(settings.get("province") or "湖南").strip() or "湖南"
+    global_only = bool(settings.get("only_target_province", True))
+    if global_only:
+        return province, True, True
+    if requested_only_target_province is None:
+        return province, False, False
+    return province, bool(requested_only_target_province), False
+
+
 def ingest_records(
     conn: sqlite3.Connection,
     records: List[Dict[str, Any]],
     task_id: Optional[int] = None,
     commit_each: bool = False,
     comment_max_age_days: int = 0,
+    only_target_province: Optional[bool] = None,
+    target_province: Optional[str] = None,
 ) -> Dict[str, int]:
     settings = db.get_settings(conn)
+    task_only_prov: Any = only_target_province
+    task_prov: Optional[str] = target_province
+    if task_id and (task_only_prov is None or not task_prov):
+        trow = conn.execute("SELECT config_json FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
+        if trow:
+            tcfg = _parse_json(trow["config_json"], {})
+            if isinstance(tcfg, dict):
+                if task_only_prov is None and "only_target_province" in tcfg:
+                    task_only_prov = bool(tcfg["only_target_province"])
+                if not task_prov and tcfg.get("target_province"):
+                    task_prov = str(tcfg.get("target_province"))
+    eff_province, eff_only_prov, _ = resolve_task_region_scope(
+        settings,
+        requested_only_target_province=task_only_prov,
+        requested_province=task_prov,
+    )
     max_age_days = max(0, int(comment_max_age_days or 0))
     age_cutoff = (
         datetime.now(timezone.utc) - timedelta(days=max_age_days)
@@ -702,11 +742,11 @@ def ingest_records(
             stats["skipped"] += 1
             continue
         if (
-            settings.get("only_target_province", True)
+            eff_only_prov
             and item["data_mode"] == "real"
-            and not region_matches_province(item["author_region"], str(settings.get("province", "湖南")))
+            and not region_matches_province(item["author_region"], eff_province)
         ):
-            target_prov = str(settings.get("province", "湖南"))
+            target_prov = eff_province
             xhs_fallback_ok = False
             if (
                 item["platform"] == "xiaohongshu"
@@ -2343,6 +2383,17 @@ def _identity_batch_scope_rows(
         f = scope_payload.get("filters")
         if not isinstance(f, dict):
             f = scope_payload if isinstance(scope_payload, dict) else {}
+        # 回收站或非抖音平台筛选结果中不包含可补全的在库抖音线索，严格返回空集与列表一致
+        if _truthy(f.get("deleted")):
+            return []
+        raw_plat = str(f.get("platform") or "").strip().lower()
+        if raw_plat and raw_plat != "douyin":
+            return []
+        raw_q = str(f.get("q") or f.get("query") or "").strip()
+        raw_douyin_id = str(f.get("douyin_id") or "").strip()
+        if _truthy(f.get("exact_douyin_id")) and raw_q and not raw_douyin_id:
+            raw_douyin_id = raw_q
+            raw_q = ""
         min_score = f.get("min_score")
         if min_score in ("", None):
             min_score = None
@@ -2359,20 +2410,24 @@ def _identity_batch_scope_rows(
                 max_score = int(max_score)
             except (TypeError, ValueError):
                 max_score = None
+        raw_tid = f.get("task_id") or None
+        raw_tscope = f.get("task_scope") if raw_tid else None
         where_f, params_f = _lead_filters(
-            query=f.get("q") or f.get("query") or None,
+            query=raw_q or None,
             grade=f.get("grade") or None,
             status=f.get("status") or None,
             region=f.get("region") or None,
             keyword=f.get("keyword") or None,
             has_contact=f.get("has_contact") if f.get("has_contact") in ("1", "0", 1, 0, True, False) else None,
             data_mode=f.get("data_mode") if f.get("data_mode") in VALID_MODES else None,
+            platform="douyin",
             min_score=min_score,
             max_score=max_score,
             persona=f.get("persona") or None,
             need_type=f.get("need_type") or None,
             year_tag=f.get("year_tag") or None,
             ip_province=province if only_province else None,
+            xhs_text_fallback=bool(settings.get("xhs_allow_text_region_fallback", True)),
             hide_noise=f.get("hide_noise") if f.get("hide_noise") in ("1", "true", True, 1) else None,
             hide_creator=f.get("hide_creator") if f.get("hide_creator") in ("1", "true", True, 1) else None,
             due_follow=f.get("due_follow") if f.get("due_follow") in ("1", "true", True, 1) else None,
@@ -2380,9 +2435,9 @@ def _identity_batch_scope_rows(
             annotation=f.get("annotation") if f.get("annotation") in ("annotated", "unannotated") else None,
             annotation_label=f.get("annotation_label") or None,
             douyin_id_status=f.get("douyin_id_status") or None,
-            douyin_id=f.get("douyin_id") or None,
-            task_id=f.get("task_id") or None,
-            task_scope=f.get("task_scope") or None,
+            douyin_id=raw_douyin_id or None,
+            task_id=raw_tid,
+            task_scope=raw_tscope,
             export_status=f.get("export_status") or None,
             school_fit=f.get("school_fit") or None,
             matched_major=f.get("matched_major") or None,
@@ -2513,6 +2568,11 @@ def create_identity_batch_job(
     stored_payload: Dict[str, Any] = {}
     if scope_type == "filters":
         f = payload.get("filters") if isinstance(payload.get("filters"), dict) else {}
+        if _truthy(f.get("deleted")):
+            raise ServiceError("回收站中的线索不支持批量补全，请先恢复到线索池")
+        raw_plat = str(f.get("platform") or "").strip().lower()
+        if raw_plat and raw_plat != "douyin":
+            raise ServiceError("当前筛选仅包含非抖音平台线索，无法发起抖音号批量补全")
         stored_payload["filters"] = {k: v for k, v in f.items() if v not in (None, "")}
     elif scope_type == "grade":
         stored_payload["grade"] = str(payload.get("grade") or "A,B,C")
@@ -3425,6 +3485,8 @@ def cleanup_expired_leads(
 
 
 def _export_rows(conn: sqlite3.Connection, filters: Dict[str, Any]):
+    if _truthy(filters.get("deleted")):
+        raise ServiceError("回收站中的线索不支持导出，请先恢复到线索池后再导出")
     filters.pop("sort", None)
     filters.pop("page", None)
     filters.pop("page_size", None)
@@ -3437,6 +3499,7 @@ def _export_rows(conn: sqlite3.Connection, filters: Dict[str, Any]):
         persona=filters.get("persona"), need_type=filters.get("need_type"), year_tag=filters.get("year_tag"),
         hide_noise=filters.get("hide_noise"), hide_creator=filters.get("hide_creator"),
         due_follow=filters.get("due_follow"),
+        deleted=None,
         annotation=filters.get("annotation"), annotation_label=filters.get("annotation_label"),
         blind=is_blind,
         douyin_id_status=filters.get("douyin_id_status"),
@@ -3476,6 +3539,84 @@ def _should_mark_exported(filters: Dict[str, Any], is_blind: bool) -> bool:
     if raw is None or raw == "":
         return not is_blind
     return _truthy(raw)
+
+
+def preview_leads_export(conn: sqlite3.Connection, **filters: Any) -> Dict[str, Any]:
+    """下载前预览导出范围：总人数、各等级人数、私信状态分布（区分确认可私信/未检测/关私信）与导出状态影响。"""
+    is_blind = _truthy(filters.get("blind"))
+    will_mark = _should_mark_exported(filters, is_blind)
+    rows, settings = _export_rows(conn, dict(filters))
+    grade_counts = {"S": 0, "A": 0, "B": 0, "C": 0}
+    dm_counts = {"open": 0, "unknown": 0, "restricted": 0}
+    platform_counts = {"douyin": 0, "xiaohongshu": 0}
+    exported_counts = {"unexported": 0, "exported": 0}
+    for row in rows:
+        g = str(row["grade"] or "C")
+        if g in grade_counts:
+            grade_counts[g] += 1
+        dm = str(row["dm_status"] or "unknown").strip().lower()
+        if dm not in dm_counts:
+            dm = "unknown"
+        dm_counts[dm] += 1
+        plat = str(row["platform"] or "douyin").strip().lower()
+        platform_counts[plat] = platform_counts.get(plat, 0) + 1
+        if str(row["exported_at"] or ""):
+            exported_counts["exported"] += 1
+        else:
+            exported_counts["unexported"] += 1
+
+    export_status_labels = {"unexported": "仅未导出", "exported": "仅已导出"}
+    filter_tags: List[str] = []
+    if not is_blind and filters.get("grade"):
+        filter_tags.append(f"意向等级：{filters.get('grade')}")
+    if filters.get("status") in STATUS_LABELS:
+        filter_tags.append(f"跟进状态：{STATUS_LABELS[str(filters.get('status'))]}")
+    if filters.get("export_status") in export_status_labels:
+        filter_tags.append(export_status_labels[str(filters.get("export_status"))])
+    if filters.get("platform") in PLATFORM_LABELS:
+        filter_tags.append(f"来源平台：{PLATFORM_LABELS[str(filters.get('platform'))]}")
+    if not is_blind and filters.get("school_fit"):
+        sf = str(filters.get("school_fit"))
+        filter_tags.append(f"本校适配：{'推荐重点跟进' if sf == 'recommended' else SCHOOL_FIT_LABELS.get(sf, sf)}")
+    if not is_blind and filters.get("matched_major"):
+        filter_tags.append(f"专业群：{filters.get('matched_major')}")
+    if filters.get("dm_status") in DM_STATUS_LABELS:
+        filter_tags.append(f"私信状态：{DM_STATUS_LABELS[str(filters.get('dm_status'))]}")
+    if _truthy(filters.get("hide_dm_restricted")):
+        filter_tags.append("排除关私信/受限")
+    if not is_blind and _truthy(filters.get("hide_noise")):
+        filter_tags.append("排除水评")
+    if not is_blind and _truthy(filters.get("hide_creator")):
+        filter_tags.append("排除机构号/创作者")
+    if not is_blind and _truthy(filters.get("hide_mismatch")):
+        filter_tags.append("排除排斥民办/慎跟")
+    if filters.get("task_id"):
+        scope_lbl = "含老线索新评论" if str(filters.get("task_scope") or "").lower() == "all" else "仅本次新增"
+        filter_tags.append(f"采集批次：#{filters.get('task_id')}（{scope_lbl}）")
+    if filters.get("query"):
+        filter_tags.append(f"搜索：{filters.get('query')}")
+    if filters.get("douyin_id"):
+        filter_tags.append(f"精确抖音号：{filters.get('douyin_id')}")
+    if _truthy(filters.get("due_follow")):
+        filter_tags.append("待回访")
+    if filters.get("active_days"):
+        filter_tags.append(f"近 {filters.get('active_days')} 天活跃")
+
+    only_ip = bool(settings.get("only_target_province", True))
+    province = str(settings.get("province") or "湖南")
+    result: Dict[str, Any] = {
+        "total": len(rows),
+        "blind": is_blind,
+        "will_mark_exported": will_mark,
+        "dm_counts": dm_counts,
+        "platform_counts": platform_counts,
+        "exported_counts": exported_counts,
+        "filter_summary": filter_tags,
+        "ip_scope": {"only_target_province": only_ip, "province": province},
+    }
+    if not is_blind:
+        result["grade_counts"] = grade_counts
+    return result
 
 
 def _export_batch_meta(conn: sqlite3.Connection, filters: Dict[str, Any], fmt: str) -> Tuple[str, Optional[Dict[str, Any]], str]:
@@ -3580,7 +3721,7 @@ def export_leads_csv(conn: sqlite3.Connection, **filters: Any) -> str:
         "抖音号状态", "抖音号来源",
         "来源关键词", "代表评论", "评论视频/笔记", "评分依据",
         "人群分类", "核心需求", "目标年份", "详细标签", "建议跟进策略",
-        "首次发现", "最近采集", "真实活跃时间", "私信状态", "备注", "来源平台", "数据模式",
+        "首次发现", "最近采集", "真实活跃时间", "私信状态", "备注", "来源平台", "数据模式", "线索ID",
     ])
     for row in rows:
         item = _serialize_lead(row)
@@ -3605,6 +3746,7 @@ def export_leads_csv(conn: sqlite3.Connection, **filters: Any) -> str:
             item.get("dm_status_label", "未检测"),
             item["note"], item["platform_label"],
             MODE_LABELS.get(item["data_mode"], item["data_mode"]),
+            item["id"],
         ])
     if should_mark and rows:
         mark_leads_exported(conn, [int(r["id"]) for r in rows], batch_label)
@@ -3743,7 +3885,7 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
             "手机号", "微信号", "QQ", "抖音号状态", "抖音号来源", "来源关键词",
             "代表评论", "评论视频/笔记", "详细标签", "评分依据", "建议跟进策略",
             "首次发现", "最近采集", "真实活跃时间",
-            "私信状态", "跟进备注", "来源平台", "数据模式",
+            "私信状态", "跟进备注", "来源平台", "数据模式", "线索ID",
         ]
         detail_rows = [detail_headers]
         for item in serialized_items:
@@ -3775,42 +3917,16 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
                 item.get("dm_status_label", "未检测"), item["note"],
                 item["platform_label"],
                 MODE_LABELS.get(item["data_mode"], item["data_mode"]),
+                int(item["id"]),
             ])
         builder.add_sheet(
             "线索明细", detail_rows,
-            widths=[13, 20, 24, 20, 10, 14, 22, 10, 14, 16, 12, 10, 12, 14, 14, 16, 16, 12, 16, 16, 16, 46, 32, 28, 40, 46, 18, 18, 18, 12, 26, 10, 10],
+            widths=[13, 20, 24, 20, 10, 14, 22, 10, 14, 16, 12, 10, 12, 14, 14, 16, 16, 12, 16, 16, 16, 46, 32, 28, 40, 46, 18, 18, 18, 12, 26, 10, 10, 10],
             autofilter=True,
         )
 
-    is_batch_scoped = bool(task_info) or bool(filters.get("export_status"))
-    if is_batch_scoped:
-        stats_rows = _stats_from_serialized_items(serialized_items, is_blind)
-    else:
-        stats_rows = [["统计维度", "分类", "数量"]]
-        if not is_blind:
-            grade_labels = {"S": "S 极高意向", "A": "A 高意向", "B": "B 可培育", "C": "C 低意向"}
-            ov_s = int(overview_data["grades"].get("S", 0))
-            ov_keys = ("S", "A", "B", "C") if ov_s > 0 else ("A", "B", "C")
-            for key in ov_keys:
-                stats_rows.append(["意向等级", grade_labels[key], int(overview_data["grades"].get(key, 0))])
-        for key, count in overview_data["statuses"].items():
-            stats_rows.append(["跟进状态", STATUS_LABELS.get(key, key), int(count)])
-        if not is_blind:
-            for item in overview_data.get("personas", []):
-                stats_rows.append(["人群身份", item["name"], int(item["count"])])
-            for item in overview_data.get("needs", []):
-                stats_rows.append(["核心需求", item["name"], int(item["count"])])
-            for item in overview_data.get("years", []):
-                stats_rows.append(["目标年份", item["name"], int(item["count"])])
-        for item in overview_data.get("regions", []):
-            stats_rows.append(["地域分布", item["region"], int(item["count"])])
-        for item in overview_data.get("keywords", []):
-            stats_rows.append(["来源关键词", item["keyword"], int(item["count"])])
-        id_prog = identity_progress(conn, scope="current")["summary"]
-        stats_rows.append(["抖音号获取", "已获取（自动）", int(id_prog["resolved"])])
-        stats_rows.append(["抖音号获取", "人工录入", int(id_prog["manual"])])
-        stats_rows.append(["抖音号获取", "未获取", int(id_prog["missing"])])
-        stats_rows.append(["抖音号获取", "补全失败", int(id_prog["failed"])])
+    # 分类统计始终严格按本次导出明细行计算，保证「线索明细」与「分类统计」口径一致
+    stats_rows = _stats_from_serialized_items(serialized_items, is_blind)
     builder.add_sheet("分类统计", stats_rows, widths=[16, 28, 12], autofilter=False)
 
     export_status_labels = {"unexported": "仅未导出", "exported": "仅已导出"}
@@ -3863,7 +3979,7 @@ def export_leads_xlsx(conn: sqlite3.Connection, **filters: Any) -> bytes:
         ["本次导出筛选条件", "；".join(active_filters) if active_filters else "无（导出当前范围内全部线索）"],
         ["IP 属地规则", ip_rule],
         ["目标届别", f"{settings.get('target_year', 2027)} 届 · {settings.get('province', '湖南')}"],
-        ["说明-1", "「线索明细」按当前筛选条件导出；" + ("按批次/导出状态导出时，「分类统计」仅统计本次导出结果。" if is_batch_scoped else "「分类统计」按当前系统范围（含 IP 限制）整体统计。")],
+        ["说明-1", "「线索明细」与「分类统计」均严格按本次导出筛选结果统计，与导出行数完全一致。"],
         ["说明-2", "抖音仅公开省级 IP 属地，系统不获取、不保存精确 IP 地址。"],
         ["说明-3", "联系方式包含公开评论提取及人工补录，请妥善保管本文件并在必要时及时删除。"],
         ["说明-4", "优先点击 D 列打开抖音主页。也可复制 C 列抖音号搜索用户，搜索后请核对主页。显示“未获取”时请勿按昵称猜测。"],
@@ -4819,6 +4935,11 @@ def build_watchlist_task_payload(conn: sqlite3.Connection, options: Optional[Dic
     raw_age = opts.get("comment_max_age_days")
     comment_max_age_days = 30 if raw_age is None or raw_age == "" else int(raw_age)
     include_replies = True if "include_replies" not in opts else bool(opts["include_replies"])
+    settings = db.get_settings(conn)
+    eff_province, eff_only_prov, _ = resolve_task_region_scope(
+        settings,
+        requested_only_target_province=opts.get("only_target_province") if "only_target_province" in opts else None,
+    )
     cfg: Dict[str, Any] = {
         "platform": plat,
         "max_comments": max(1, min(500, max_comments)),
@@ -4827,9 +4948,9 @@ def build_watchlist_task_payload(conn: sqlite3.Connection, options: Optional[Dic
         "max_reply_expands": 5,
         "skip_recent_hours": 0,
         "wait_captcha": True,
+        "target_province": eff_province,
+        "only_target_province": eff_only_prov,
     }
-    if "only_target_province" in opts:
-        cfg["only_target_province"] = bool(opts["only_target_province"])
     if is_xhs and opts.get("xhs_site_edition") in VALID_XHS_EDITIONS:
         cfg["xhs_site_edition"] = str(opts["xhs_site_edition"])
     default_name = (
@@ -4935,6 +5056,11 @@ def create_task(conn: sqlite3.Connection, payload: Dict[str, Any]) -> Dict[str, 
     if not keywords and not target_videos and not has_retry_videos:
         raise ServiceError("请至少选择一个启用中的关键词，或粘贴一条目标链接")
     settings = db.get_settings(conn)
+    eff_province, eff_only_prov, locked_by_global = resolve_task_region_scope(
+        settings,
+        requested_only_target_province=incoming_config.get("only_target_province") if "only_target_province" in incoming_config else None,
+        requested_province=incoming_config.get("target_province"),
+    )
     defaults: Dict[str, Any] = {
         "platform": task_platform,
         "max_videos": int(settings.get("max_videos_per_keyword", 12)),
@@ -4946,7 +5072,9 @@ def create_task(conn: sqlite3.Connection, payload: Dict[str, Any]) -> Dict[str, 
         "publish_time": "180" if task_platform == "xiaohongshu" else "0",
         "skip_recent_hours": 24,
         "comment_max_age_days": 30,
-        "only_target_province": bool(settings.get("only_target_province", True)),
+        "target_province": eff_province,
+        "only_target_province": eff_only_prov,
+        "region_locked_by_global": locked_by_global,
     }
     if task_platform == "xiaohongshu":
         raw_ed = str(incoming_config.get("xhs_site_edition") or settings.get("xhs_site_edition") or "cn").strip().lower()
@@ -4968,9 +5096,13 @@ def create_task(conn: sqlite3.Connection, payload: Dict[str, Any]) -> Dict[str, 
                 config[key] = min(high, max(low, int(incoming_config[key])))
             except (TypeError, ValueError):
                 pass
-    for key in ("include_replies", "wait_captcha", "only_target_province"):
+    for key in ("include_replies", "wait_captcha"):
         if key in incoming_config:
             config[key] = bool(incoming_config[key])
+    # 属地快照统一由 resolve_task_region_scope 决定（全局开启时禁止任务级放开跨省）
+    config["target_province"] = eff_province
+    config["only_target_province"] = eff_only_prov
+    config["region_locked_by_global"] = locked_by_global
     if "sort_type" in incoming_config:
         val = str(incoming_config["sort_type"])
         if val in VALID_SORT_TYPES:
@@ -5301,7 +5433,10 @@ def task_log_path(task_id: int) -> str:
     return str(__import__("app.config", fromlist=["LOG_DIR"]).LOG_DIR / f"task-{task_id}.log")
 
 
-def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
+def overview(conn: sqlite3.Connection, blind: Optional[Any] = None) -> Dict[str, Any]:
+    from . import ops_features
+
+    is_blind = _truthy(blind)
     settings = db.get_settings(conn)
     province = str(settings.get("province") or "湖南")
     only_ip = bool(settings.get("only_target_province", True))
@@ -5476,6 +5611,9 @@ def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
     enabled_keywords = conn.execute("SELECT COUNT(*) AS c FROM keywords WHERE enabled = 1").fetchone()["c"]
     total_keywords = conn.execute("SELECT COUNT(*) AS c FROM keywords").fetchone()["c"]
     conversion = round((statuses["converted"] / total) * 100, 1) if total else 0.0
+    conversion_rankings = ops_features.compute_conversion_rankings(
+        conn, scope, scope_params, settings, blind=is_blind
+    )
     return {
         "app": {"name": APP_NAME},
         "kpis": {
@@ -5521,6 +5659,7 @@ def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
         "years": years,
         "school_fits": school_fits,
         "school_majors": school_majors,
+        "conversion": conversion_rankings,
         "tasks": recent_tasks,
         "task_batches": task_batches,
         "keywords_stats": {"enabled": enabled_keywords, "total": total_keywords},
@@ -5538,6 +5677,18 @@ def overview(conn: sqlite3.Connection) -> Dict[str, Any]:
             },
         },
     }
+
+
+def conversion_rankings(conn: sqlite3.Connection, blind: Optional[Any] = None) -> Dict[str, Any]:
+    """返回当前属地范围的转化漏斗及多维度转化排行（关键词、渠道、等级、专业群、14日趋势）。"""
+    from . import ops_features
+
+    settings = db.get_settings(conn)
+    prov_sql, scope_params = _province_scope_sql(settings, "l")
+    scope = f"l.deleted_at = '' AND {prov_sql}"
+    return ops_features.compute_conversion_rankings(
+        conn, scope, scope_params, settings, blind=_truthy(blind)
+    )
 
 
 def annotation_evaluation(conn: sqlite3.Connection, blind: Optional[Any] = None) -> Dict[str, Any]:
@@ -5948,48 +6099,57 @@ def _serialize_scoring_version(row: sqlite3.Row) -> Dict[str, Any]:
 
 
 def _ensure_builtin_scoring_versions(conn: sqlite3.Connection) -> None:
+    existing_codes = {
+        str(r["version_code"])
+        for r in conn.execute("SELECT version_code FROM scoring_rule_versions").fetchall()
+    }
+    if {LEGACY_V3_VERSION_CODE, DEFAULT_V4_VERSION_CODE, SCHOOL_V4_VERSION_CODE}.issubset(existing_codes):
+        return
     now_ts = _now()
     has_active = conn.execute("SELECT 1 FROM scoring_rule_versions WHERE is_active = 1 LIMIT 1").fetchone()
-    conn.execute(
-        "INSERT OR IGNORE INTO scoring_rule_versions "
-        "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
-        "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-        (
-            LEGACY_V3_VERSION_CODE,
-            ENGINE_V3,
-            "旧版评分引擎（v3 基线）",
-            json.dumps({"grade_a": 32, "grade_b": 16}, ensure_ascii=False),
-            "保留既有 A/B/C 评分规则作为基线，支持随时一键回退",
-            0 if has_active else 1,
-            now_ts,
-        ),
-    )
-    conn.execute(
-        "INSERT OR IGNORE INTO scoring_rule_versions "
-        "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
-        "VALUES (?, ?, ?, ?, ?, 1, 0, ?)",
-        (
-            DEFAULT_V4_VERSION_CODE,
-            ENGINE_V4,
-            "新版 100 分制引擎（通用单招默认）",
-            json.dumps(default_v4_config(), ensure_ascii=False),
-            "7 维 100 分制（25/20/15/15/10/10/5），S/A/B/C 四级（75/50/25），地域独立筛选不加分",
-            now_ts,
-        ),
-    )
-    conn.execute(
-        "INSERT OR IGNORE INTO scoring_rule_versions "
-        "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
-        "VALUES (?, ?, ?, ?, ?, 1, 0, ?)",
-        (
-            SCHOOL_V4_VERSION_CODE,
-            ENGINE_V4,
-            "本校招生评分版（株洲科技职业学院）",
-            json.dumps(school_v4_config(), ensure_ascii=False),
-            "7 维 100 分制 + 本校直询(+25)/五大专业群与低分保底(+10~22)/竞品溢出(+8)，排斥民办封顶 C 类、未设专业封顶 B 类",
-            now_ts,
-        ),
-    )
+    if LEGACY_V3_VERSION_CODE not in existing_codes:
+        conn.execute(
+            "INSERT OR IGNORE INTO scoring_rule_versions "
+            "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+            (
+                LEGACY_V3_VERSION_CODE,
+                ENGINE_V3,
+                "旧版评分引擎（v3 基线）",
+                json.dumps({"grade_a": 32, "grade_b": 16}, ensure_ascii=False),
+                "保留既有 A/B/C 评分规则作为基线，支持随时一键回退",
+                0 if has_active else 1,
+                now_ts,
+            ),
+        )
+    if DEFAULT_V4_VERSION_CODE not in existing_codes:
+        conn.execute(
+            "INSERT OR IGNORE INTO scoring_rule_versions "
+            "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 1, 0, ?)",
+            (
+                DEFAULT_V4_VERSION_CODE,
+                ENGINE_V4,
+                "新版 100 分制引擎（通用单招默认）",
+                json.dumps(default_v4_config(), ensure_ascii=False),
+                "7 维 100 分制（25/20/15/15/10/10/5），S/A/B/C 四级（75/50/25），地域独立筛选不加分",
+                now_ts,
+            ),
+        )
+    if SCHOOL_V4_VERSION_CODE not in existing_codes:
+        conn.execute(
+            "INSERT OR IGNORE INTO scoring_rule_versions "
+            "(version_code, engine, name, config_json, note, is_builtin, is_active, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 1, 0, ?)",
+            (
+                SCHOOL_V4_VERSION_CODE,
+                ENGINE_V4,
+                "本校招生评分版（株洲科技职业学院）",
+                json.dumps(school_v4_config(), ensure_ascii=False),
+                "7 维 100 分制 + 本校直询(+25)/五大专业群与低分保底(+10~22)/竞品溢出(+8)，排斥民办封顶 C 类、未设专业封顶 B 类",
+                now_ts,
+            ),
+        )
 
 
 def get_lead_scoring_version(conn: sqlite3.Connection) -> Dict[str, Any]:

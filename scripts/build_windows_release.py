@@ -291,52 +291,61 @@ def audit_zip(zip_path: Path) -> Dict[str, object]:
 
 
 def main() -> int:
+    import tempfile
+
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
-    # 清理旧版本 Windows 交付产物，避免 handoff/ 内残留旧包造成混淆
-    for old_item in OUT_ROOT.glob("单招线索雷达-Windows版-*"):
-        if old_item.is_dir():
-            shutil.rmtree(old_item)
-        else:
-            old_item.unlink()
 
-    RELEASE_DIR.mkdir(parents=True, exist_ok=True)
+    # 先在临时目录完成构建与完整审计，全部通过后再落盘到 handoff/，且不删除其他历史版本的交付包
+    with tempfile.TemporaryDirectory(prefix="danzhao-win-stage-") as stage_root:
+        stage_dir = Path(stage_root) / RELEASE_NAME
+        stage_zip = Path(stage_root) / f"{RELEASE_NAME}.zip"
+        stage_dir.mkdir(parents=True, exist_ok=True)
 
-    app_count = _copy_tree_filtered(ROOT / "app", RELEASE_DIR / "app", (".py",))
-    collector_count = _copy_tree_filtered(ROOT / "collector", RELEASE_DIR / "collector", (".py", ".txt"))
-    web_count = _copy_tree_filtered(ROOT / "web", RELEASE_DIR / "web", (".html", ".js", ".css", ".svg", ".png", ".ico", ".json"))
+        app_count = _copy_tree_filtered(ROOT / "app", stage_dir / "app", (".py",))
+        collector_count = _copy_tree_filtered(ROOT / "collector", stage_dir / "collector", (".py", ".txt"))
+        web_count = _copy_tree_filtered(ROOT / "web", stage_dir / "web", (".html", ".js", ".css", ".svg", ".png", ".ico", ".json"))
 
-    (RELEASE_DIR / "scripts").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ROOT / "scripts" / "win_helper.py", RELEASE_DIR / "scripts" / "win_helper.py")
+        (stage_dir / "scripts").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "scripts" / "win_helper.py", stage_dir / "scripts" / "win_helper.py")
 
-    for bat_name in EXPECTED_BATS:
-        _copy_text_crlf(ROOT / "windows" / bat_name, RELEASE_DIR / bat_name)
-    for doc_name in EXPECTED_DOCS:
-        shutil.copy2(ROOT / "windows" / doc_name, RELEASE_DIR / doc_name)
+        for bat_name in EXPECTED_BATS:
+            _copy_text_crlf(ROOT / "windows" / bat_name, stage_dir / bat_name)
+        for doc_name in EXPECTED_DOCS:
+            shutil.copy2(ROOT / "windows" / doc_name, stage_dir / doc_name)
 
-    docs_dir = RELEASE_DIR / "docs"
-    docs_dir.mkdir(parents=True, exist_ok=True)
-    for extra_doc in EXTRA_RELEASE_DOCS:
-        shutil.copy2(ROOT / "windows" / extra_doc, docs_dir / extra_doc)
+        docs_dir = stage_dir / "docs"
+        docs_dir.mkdir(parents=True, exist_ok=True)
+        for extra_doc in EXTRA_RELEASE_DOCS:
+            shutil.copy2(ROOT / "windows" / extra_doc, docs_dir / extra_doc)
 
-    # 仅建空数据目录结构（绝不拷贝任何真实数据库、登录态或日志）
-    (RELEASE_DIR / "data" / "logs").mkdir(parents=True, exist_ok=True)
-    (RELEASE_DIR / "data" / "exports").mkdir(parents=True, exist_ok=True)
+        # 仅建空数据目录结构（绝不拷贝任何真实数据库、登录态或日志）
+        (stage_dir / "data" / "logs").mkdir(parents=True, exist_ok=True)
+        (stage_dir / "data" / "exports").mkdir(parents=True, exist_ok=True)
 
-    manifest = _assemble_offline_python(RELEASE_DIR / "runtime" / "python")
-    zipped_files = _build_zip(RELEASE_DIR, RELEASE_ZIP)
-    audit = audit_zip(RELEASE_ZIP)
+        manifest = _assemble_offline_python(stage_dir / "runtime" / "python")
+        zipped_files = _build_zip(stage_dir, stage_zip)
+        audit = audit_zip(stage_zip)
 
-    print(f"Release Ver : v{__version__}")
+        print(f"Release Ver : v{__version__}")
+        print(f"Copied      : app={app_count}, collector={collector_count}, web={web_count}, zipped_files={zipped_files}")
+        for line in manifest:
+            print(f"  {line}")
+        print(f"Audit OK    : {audit['ok']} (entries={audit['total_entries']})")
+        if not audit["ok"]:
+            print("Audit issues:", audit)
+            return 1
+
+        # 审计通过后，仅替换当前版本的输出目录与 ZIP（保留历史版本交付包便于回退）
+        if RELEASE_DIR.exists():
+            shutil.rmtree(RELEASE_DIR)
+        if RELEASE_ZIP.exists():
+            RELEASE_ZIP.unlink()
+        shutil.move(str(stage_dir), str(RELEASE_DIR))
+        shutil.move(str(stage_zip), str(RELEASE_ZIP))
+
     print(f"Release Dir : {RELEASE_DIR}")
     print(f"Release ZIP : {RELEASE_ZIP} ({audit['zip_size_bytes'] / (1024 * 1024):.2f} MB)")
     print(f"ZIP SHA256  : {audit['zip_sha256']}")
-    print(f"Copied      : app={app_count}, collector={collector_count}, web={web_count}, zipped_files={zipped_files}")
-    for line in manifest:
-        print(f"  {line}")
-    print(f"Audit OK    : {audit['ok']} (entries={audit['total_entries']})")
-    if not audit["ok"]:
-        print("Audit issues:", audit)
-        return 1
     return 0
 
 

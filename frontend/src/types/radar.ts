@@ -310,6 +310,75 @@ export interface OverviewData {
   years: Array<{ name: string; count: number }>;
   school_fits: Array<{ key: string; name: string; count: number }>;
   school_majors: Array<{ name: string; count: number }>;
+  conversion?: {
+    funnel: {
+      total: number;
+      exported: number;
+      followed: number;
+      effective: number;
+      converted: number;
+      invalid: number;
+      followed_rate: number | null;
+      effective_rate: number | null;
+      conversion_rate: number | null;
+      follow_to_convert_rate: number | null;
+    };
+    by_platform: Array<{
+      platform: string;
+      label: string;
+      total: number;
+      high_intent?: number;
+      high_intent_rate?: number | null;
+      followed: number;
+      effective: number;
+      converted: number;
+      invalid: number;
+      follow_rate: number | null;
+      conversion_rate: number | null;
+      follow_to_convert_rate: number | null;
+    }>;
+    by_keyword: Array<{
+      keyword: string;
+      total: number;
+      high_intent?: number;
+      high_intent_rate?: number | null;
+      followed: number;
+      effective: number;
+      converted: number;
+      invalid: number;
+      follow_rate: number | null;
+      conversion_rate: number | null;
+      follow_to_convert_rate: number | null;
+    }>;
+    by_grade: Array<{
+      grade: string;
+      total: number;
+      followed: number;
+      effective: number;
+      converted: number;
+      invalid: number;
+      follow_rate: number | null;
+      conversion_rate: number | null;
+      follow_to_convert_rate: number | null;
+      invalid_rate: number | null;
+    }>;
+    by_major: Array<{
+      major: string;
+      total: number;
+      followed: number;
+      effective: number;
+      converted: number;
+      invalid: number;
+      follow_rate: number | null;
+      conversion_rate: number | null;
+      follow_to_convert_rate: number | null;
+    }>;
+    daily_trend: Array<{
+      date: string;
+      new_leads: number;
+      converted: number;
+    }>;
+  };
   tasks: TaskItem[];
   task_batches: Array<{
     id: number;

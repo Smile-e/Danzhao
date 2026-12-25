@@ -881,7 +881,8 @@ class IdentityApiAndExportTests(unittest.TestCase):
         csv_rows = list(csv.reader(io.StringIO(csv_bytes.decode("utf-8-sig"))))
         hdr = csv_rows[0]
         self.assertEqual(hdr[:4], ["意向等级", "昵称", "抖音号", "主页链接"])
-        self.assertFalse(set(hdr) & {"线索ID", "uid", "sec_uid", "抖音用户ID"})
+        self.assertEqual(hdr[-1], "线索ID")
+        self.assertFalse(set(hdr) & {"uid", "sec_uid", "抖音用户ID"})
         self.assertTrue(all(len(row) == len(hdr) for row in csv_rows))
         csv_by_nick = {r[1]: r for r in csv_rows[1:]}
         self.assertEqual(csv_by_nick["数字号同学"][hdr.index("抖音号")], "00123456789012345678")
@@ -903,7 +904,8 @@ class IdentityApiAndExportTests(unittest.TestCase):
             rows = sheet1.findall(".//s:row", ns)
             headers = ["".join(c.itertext()) for c in rows[0]]
             self.assertEqual(headers[:4], hdr[:4])
-            self.assertFalse(set(headers) & {"线索ID", "uid", "sec_uid", "抖音用户ID"})
+            self.assertEqual(headers[-1], "线索ID")
+            self.assertFalse(set(headers) & {"uid", "sec_uid", "抖音用户ID"})
             for row in rows[1:]:
                 self.assertEqual(len(row), len(headers))
                 self.assertEqual("".join(row[3].itertext()), "打开抖音主页" if row[3].get("r") in {"D2", "D3"} else "未获取")

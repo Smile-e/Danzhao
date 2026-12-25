@@ -243,9 +243,10 @@ class DouyinCollector:
             self.retry_keywords = []
         else:
             self.retry_keywords = list(self.keywords)
-        self.target_province = str(settings.get("province") or "湖南")
-        self.only_target_province = bool(
-            self.config.get("only_target_province", settings.get("only_target_province", True))
+        self.target_province, self.only_target_province, _ = service.resolve_task_region_scope(
+            settings,
+            requested_only_target_province=self.config.get("only_target_province"),
+            requested_province=self.config.get("target_province"),
         )
         self._target_cities = [city for city, prov in CITY_TO_PROVINCE.items() if prov == self.target_province]
         self._other_provinces = [prov for prov in PROVINCES if prov != self.target_province]
@@ -1528,6 +1529,8 @@ class DouyinCollector:
                     task_id=self.task_id,
                     commit_each=False,
                     comment_max_age_days=self.comment_max_age_days,
+                    only_target_province=self.only_target_province,
+                    target_province=self.target_province,
                 )
             for key in ("new_leads", "updated_leads", "new_evidence", "skipped", "filtered_region", "filtered_old"):
                 self.total_stats[key] = int(self.total_stats.get(key, 0)) + int(stats.get(key, 0))
